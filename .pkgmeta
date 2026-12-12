@@ -1,0 +1,6 @@
+package-as: MobSniper
+
+ignore:
+  - .github
+  - .gitignore
+  - .pkgmeta

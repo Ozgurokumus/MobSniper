@@ -4,6 +4,7 @@
 ## Notes: Periodically scans, marks, and alerts on watched mobs; search by quest name, drop item, or mob name.
 ## Author: MobSniper
 ## Version: 1.0.0
+## X-Curse-Project-ID: 1869777
 ## SavedVariables: MobSniperDB
 ## OptionalDeps: Questie, EllesmereUI, EllesmereUIQuestTracker
 
