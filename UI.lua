@@ -1030,13 +1030,20 @@ local function RunSearch()
     if searchPlaceholder then
         if query == "" then searchPlaceholder:Show() else searchPlaceholder:Hide() end
     end
+    UpdateFavStarButton()
     if currentMode == "SAVED" then
+        if NS.DB and NS.DB.CancelSearch then NS.DB.CancelSearch() end
         currentResults = BuildSavedResults()
+        RenderResults()
+    elseif NS.DB and NS.DB.SearchAsync then
+        NS.DB.SearchAsync(query, currentMode, function(results)
+            currentResults = results
+            RenderResults()
+        end)
     else
         currentResults = NS.DB.Search(query, currentMode)
+        RenderResults()
     end
-    UpdateFavStarButton()
-    RenderResults()
 end
 NS.RefreshCurrentView = RunSearch
 

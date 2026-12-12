@@ -9,6 +9,28 @@ local cachedQuestieDB = nil
 local mobRankByName = {}
 local mobIDByName = {}
 
+-- Lazy name caches so repeated searches never re-deserialize QuestieDB
+local questNameCache = {}      -- [questID] = name or false
+local questLowerCache = {}     -- [questID] = lowerName
+local itemNameCache = {}       -- [itemID]  = name or false
+local itemLowerCache = {}      -- [itemID]  = lowerName
+local npcNameCache = {}        -- [npcID]   = name or false
+local npcLowerCache = {}       -- [npcID]   = lowerName
+
+local function GetTimeMs()
+    if debugprofilestop then
+        return debugprofilestop()
+    end
+    return (GetTime and GetTime() or 0) * 1000
+end
+
+local function GetFrameBudgetMs()
+    if InCombatLockdown and InCombatLockdown() then
+        return 6
+    end
+    return 12
+end
+
 local function GetQuestieDB()
     if cachedQuestieDB then
         return cachedQuestieDB
@@ -92,18 +114,40 @@ function DB.GetMobNPCID(mobName)
     if mobIDByName[lower] then
         return mobIDByName[lower]
     end
-    -- Lazy lookup in QuestieDB if not cached yet
+    -- Lazy lookup in QuestieDB if not cached yet (time-bounded to never stall a frame)
     local qdb = GetQuestieDB()
     if qdb and type(qdb.NPCPointers) == "table" then
+        local startMs = GetTimeMs()
+        local checked = 0
         for npcID in pairs(qdb.NPCPointers) do
-            local name = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-            if type(name) == "string" and string.lower(name) == lower then
+            local lowerName = npcLowerCache[npcID]
+            if lowerName == nil then
+                local cached = npcNameCache[npcID]
+                if cached == nil then
+                    local name = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
+                    if type(name) == "string" then
+                        npcNameCache[npcID] = name
+                        lowerName = string.lower(name)
+                        npcLowerCache[npcID] = lowerName
+                        if not mobIDByName[lowerName] then
+                            mobIDByName[lowerName] = npcID
+                        end
+                    else
+                        npcNameCache[npcID] = false
+                    end
+                end
+            end
+            if lowerName == lower then
                 mobIDByName[lower] = npcID
                 if mobRankByName[lower] == nil then
                     local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank")
                     if type(rank) == "number" then mobRankByName[lower] = rank end
                 end
                 return npcID
+            end
+            checked = checked + 1
+            if checked % 200 == 0 and (GetTimeMs() - startMs) >= 8 then
+                break
             end
         end
     end
@@ -337,15 +381,35 @@ function DB.GetActiveQuests(filterLower)
     return results
 end
 
-local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit)
+local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, stepFn)
     local qdb = GetQuestieDB()
     if not qdb or type(qdb.QuestPointers) ~= "table" then return end
 
     local count = 0
+    local checked = 0
     for questID in pairs(qdb.QuestPointers) do
+        checked = checked + 1
+        if stepFn and checked % 150 == 0 then
+            if stepFn() == false then return end
+        end
+
         if not seenQuestIDs[questID] then
-            local name = SafeQuery(qdb.QueryQuestSingle, questID, "name")
-            if type(name) == "string" and string.find(string.lower(name), queryLower, 1, true) then
+            local name = questNameCache[questID]
+            local lowerName = questLowerCache[questID]
+            if name == nil then
+                local qName = SafeQuery(qdb.QueryQuestSingle, questID, "name")
+                if type(qName) == "string" then
+                    name = qName
+                    lowerName = string.lower(qName)
+                    questNameCache[questID] = name
+                    questLowerCache[questID] = lowerName
+                else
+                    questNameCache[questID] = false
+                    name = false
+                end
+            end
+
+            if name and lowerName and string.find(lowerName, queryLower, 1, true) then
                 local mobs = DB.GetMobsForQuestID(questID)
                 if #mobs > 0 then
                     local level = SafeQuery(qdb.QueryQuestSingle, questID, "questLevel") or 0
@@ -376,15 +440,35 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit)
     end
 end
 
-local function SearchQuestieItems(queryLower, results, limit)
+local function SearchQuestieItems(queryLower, results, limit, stepFn)
     local qdb = GetQuestieDB()
     if not qdb or type(qdb.ItemPointers) ~= "table" then return end
 
     local count = 0
+    local checked = 0
     local seenItemNames = {}
     for itemID in pairs(qdb.ItemPointers) do
-        local name = SafeQuery(qdb.QueryItemSingle, itemID, "name")
-        if type(name) == "string" and not seenItemNames[name] and string.find(string.lower(name), queryLower, 1, true) then
+        checked = checked + 1
+        if stepFn and checked % 150 == 0 then
+            if stepFn() == false then return end
+        end
+
+        local name = itemNameCache[itemID]
+        local lowerName = itemLowerCache[itemID]
+        if name == nil then
+            local iName = SafeQuery(qdb.QueryItemSingle, itemID, "name")
+            if type(iName) == "string" then
+                name = iName
+                lowerName = string.lower(iName)
+                itemNameCache[itemID] = name
+                itemLowerCache[itemID] = lowerName
+            else
+                itemNameCache[itemID] = false
+                name = false
+            end
+        end
+
+        if name and lowerName and not seenItemNames[name] and string.find(lowerName, queryLower, 1, true) then
             local mobs = DB.GetMobsForItemID(itemID)
             if #mobs > 0 then
                 seenItemNames[name] = true
@@ -413,20 +497,39 @@ local function SearchQuestieItems(queryLower, results, limit)
     end
 end
 
-local function SearchQuestieMobs(queryLower, results, limit)
+local function SearchQuestieMobs(queryLower, results, limit, stepFn)
     local qdb = GetQuestieDB()
     if not qdb or type(qdb.NPCPointers) ~= "table" then return end
 
     local count = 0
+    local checked = 0
     local seenNames = {}
     for npcID in pairs(qdb.NPCPointers) do
-        local name = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-        if type(name) == "string" and not seenNames[name] and string.find(string.lower(name), queryLower, 1, true) then
+        checked = checked + 1
+        if stepFn and checked % 150 == 0 then
+            if stepFn() == false then return end
+        end
+
+        local name = npcNameCache[npcID]
+        local lowerName = npcLowerCache[npcID]
+        if name == nil then
+            local nName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
+            if type(nName) == "string" then
+                name = nName
+                lowerName = string.lower(nName)
+                npcNameCache[npcID] = name
+                npcLowerCache[npcID] = lowerName
+            else
+                npcNameCache[npcID] = false
+                name = false
+            end
+        end
+
+        if name and lowerName and not seenNames[name] and string.find(lowerName, queryLower, 1, true) then
             seenNames[name] = true
             local minLvl = SafeQuery(qdb.QueryNPCSingle, npcID, "minLevel")
             local maxLvl = SafeQuery(qdb.QueryNPCSingle, npcID, "maxLevel")
             local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank") or 0
-            local lowerName = string.lower(name)
             mobRankByName[lowerName] = rank
             mobIDByName[lowerName] = npcID
             local lvlText = "NPC"
@@ -456,6 +559,156 @@ local function SearchQuestieMobs(queryLower, results, limit)
     end
 end
 
+local function SyncCustomRow(results, query, queryLower, mode)
+    if not ((mode == "MOB" or mode == "ALL") and #query >= 2) then
+        return
+    end
+    local exactFound = false
+    local customIdx = nil
+    for i, r in ipairs(results) do
+        if r.kind == "CUSTOM" then
+            customIdx = i
+        elseif r.kind == "MOB" and string.lower(r.title) == queryLower then
+            exactFound = true
+        end
+    end
+    if exactFound and customIdx then
+        table.remove(results, customIdx)
+    elseif not exactFound and not customIdx then
+        table.insert(results, 1, {
+            kind = "CUSTOM",
+            tag = "Custom",
+            title = query,
+            subtitle = "Add exact mob or player name manually",
+            mobs = { query },
+            icon = ICON_MOB_CUSTOM,
+        })
+    end
+end
+
+-- Async time-sliced search driver (prevents "script ran too long" on large Questie DBs)
+local searchDriver = CreateFrame("Frame")
+searchDriver:Hide()
+local activeSearchCo = nil
+local activeSearchId = 0
+local activeSearchFrameStart = 0
+local activeSearchBudgetMs = 12
+local activeSearchResults = nil
+local activeSearchQuery = ""
+local activeSearchQueryLower = ""
+local activeSearchMode = "ALL"
+local activeSearchCallback = nil
+
+function DB.CancelSearch()
+    activeSearchId = activeSearchId + 1
+    activeSearchCo = nil
+    activeSearchCallback = nil
+    searchDriver:Hide()
+end
+
+searchDriver:SetScript("OnUpdate", function()
+    local co = activeSearchCo
+    if not co then
+        searchDriver:Hide()
+        return
+    end
+
+    local runId = activeSearchId
+    local prevCount = activeSearchResults and #activeSearchResults or 0
+    activeSearchFrameStart = GetTimeMs()
+    activeSearchBudgetMs = GetFrameBudgetMs()
+
+    local ok = coroutine.resume(co)
+    if runId ~= activeSearchId then
+        return
+    end
+
+    local done = (not ok) or (coroutine.status(co) == "dead")
+    if done then
+        activeSearchCo = nil
+        searchDriver:Hide()
+    end
+
+    if activeSearchResults then
+        SyncCustomRow(activeSearchResults, activeSearchQuery, activeSearchQueryLower, activeSearchMode)
+    end
+
+    local cb = activeSearchCallback
+    if done then
+        activeSearchCallback = nil
+    end
+
+    if cb and (done or (activeSearchResults and #activeSearchResults ~= prevCount)) then
+        cb(activeSearchResults or {}, done)
+    end
+end)
+
+function DB.SearchAsync(rawQuery, mode, onResults)
+    DB.CancelSearch()
+    mode = mode or "ALL"
+    local query = (rawQuery or ""):match("^%s*(.-)%s*$")
+    local queryLower = string.lower(query)
+
+    if mode == "ACTIVE" or query == "" then
+        local res = DB.GetActiveQuests(mode == "ACTIVE" and queryLower or "")
+        if onResults then onResults(res, true) end
+        return res
+    end
+
+    local results = {}
+    local seenQuestIDs = {}
+
+    if mode == "ALL" or mode == "QUEST" then
+        local active = DB.GetActiveQuests(queryLower)
+        for _, r in ipairs(active) do
+            results[#results + 1] = r
+            if r.questID then
+                seenQuestIDs[r.questID] = true
+            end
+        end
+    end
+
+    SyncCustomRow(results, query, queryLower, mode)
+
+    local needsQuestie = (#query >= 2 and DB.HasQuestie())
+    if not needsQuestie then
+        if onResults then onResults(results, true) end
+        return results
+    end
+
+    -- Emit immediate Quest Log + Custom results right away
+    if onResults then onResults(results, false) end
+
+    local perCat = (mode == "ALL") and 12 or MAX_RESULTS_PER_CATEGORY
+    activeSearchResults = results
+    activeSearchQuery = query
+    activeSearchQueryLower = queryLower
+    activeSearchMode = mode
+    activeSearchCallback = onResults
+
+    local function yieldIfOverBudget()
+        if (GetTimeMs() - activeSearchFrameStart) >= activeSearchBudgetMs then
+            coroutine.yield()
+        end
+        return true
+    end
+
+    activeSearchCo = coroutine.create(function()
+        if mode == "ALL" or mode == "QUEST" then
+            SearchQuestieQuests(queryLower, results, seenQuestIDs, perCat, yieldIfOverBudget)
+        end
+        if mode == "ALL" or mode == "ITEM" then
+            SearchQuestieItems(queryLower, results, perCat, yieldIfOverBudget)
+        end
+        if mode == "ALL" or mode == "MOB" then
+            SearchQuestieMobs(queryLower, results, perCat, yieldIfOverBudget)
+        end
+    end)
+
+    searchDriver:Show()
+    return results
+end
+
 function DB.Search(rawQuery, mode)
     mode = mode or "ALL"
     local query = (rawQuery or ""):match("^%s*(.-)%s*$")
@@ -483,37 +736,23 @@ function DB.Search(rawQuery, mode)
     end
 
     if #query >= 2 and DB.HasQuestie() then
+        local startMs = GetTimeMs()
+        local maxSyncMs = (InCombatLockdown and InCombatLockdown()) and 25 or 60
+        local function stopIfOverBudget()
+            return (GetTimeMs() - startMs) < maxSyncMs
+        end
         local perCat = (mode == "ALL") and 12 or MAX_RESULTS_PER_CATEGORY
         if mode == "ALL" or mode == "QUEST" then
-            SearchQuestieQuests(queryLower, results, seenQuestIDs, perCat)
+            SearchQuestieQuests(queryLower, results, seenQuestIDs, perCat, stopIfOverBudget)
         end
         if mode == "ALL" or mode == "ITEM" then
-            SearchQuestieItems(queryLower, results, perCat)
+            SearchQuestieItems(queryLower, results, perCat, stopIfOverBudget)
         end
         if mode == "ALL" or mode == "MOB" then
-            SearchQuestieMobs(queryLower, results, perCat)
+            SearchQuestieMobs(queryLower, results, perCat, stopIfOverBudget)
         end
     end
 
-    if (mode == "MOB" or mode == "ALL") and #query >= 2 then
-        local exactFound = false
-        for _, r in ipairs(results) do
-            if r.kind == "MOB" and string.lower(r.title) == queryLower then
-                exactFound = true
-                break
-            end
-        end
-        if not exactFound then
-            table.insert(results, 1, {
-                kind = "CUSTOM",
-                tag = "Custom",
-                title = query,
-                subtitle = "Add exact mob or player name manually",
-                mobs = { query },
-                icon = ICON_MOB_CUSTOM,
-            })
-        end
-    end
-
+    SyncCustomRow(results, query, queryLower, mode)
     return results
 end
