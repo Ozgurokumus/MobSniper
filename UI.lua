@@ -1467,23 +1467,65 @@ local function CreateCopyFrame()
 end
 
 function NS.ShowCopyName(name)
-    if not copyFrame or type(name) ~= "string" or name == "" then return end
+    if not copyFrame or name == nil then return end
+    local isSecret = issecretvalue and issecretvalue(name)
+    if not isSecret then
+        if type(name) ~= "string" or name == "" then return end
+    end
+    local ok = pcall(copyFrame.editBox.SetText, copyFrame.editBox, name)
+    if not ok then return end
     copyFrame:Show()
-    copyFrame.editBox:SetText(name)
     copyFrame.editBox:SetFocus()
     copyFrame.editBox:HighlightText()
 end
 
-local function ExtractContextName(contextData)
-    if not contextData then return nil end
-    if contextData.unit and NS.SafeUnitExists and NS.SafeUnitExists(contextData.unit) and NS.GetBestUnitName then
-        local best = NS.GetBestUnitName(contextData.unit)
-        if best then return best end
+local function ResolveContextUnit(ownerRegion, contextData, tag)
+    if contextData and type(contextData.unit) == "string" and contextData.unit ~= "" then
+        return contextData.unit
     end
-    local name = contextData.name
-    if issecretvalue and issecretvalue(name) then return nil end
-    if type(name) ~= "string" or name == "" then return nil end
-    return name
+    if ownerRegion and type(ownerRegion.unit) == "string" and ownerRegion.unit ~= "" then
+        return ownerRegion.unit
+    end
+    if tag == "MENU_UNIT_TARGET" then return "target"
+    elseif tag == "MENU_UNIT_FOCUS" then return "focus"
+    elseif tag == "MENU_UNIT_SELF" then return "player"
+    elseif tag == "MENU_UNIT_PET" then return "pet"
+    end
+    return nil
+end
+
+local function ExtractContextName(ownerRegion, contextData, tag)
+    local unit = ResolveContextUnit(ownerRegion, contextData, tag)
+    if unit and NS.SafeUnitExists and NS.SafeUnitExists(unit) and NS.GetBestUnitName then
+        local best = NS.GetBestUnitName(unit)
+        if best then return best, best, unit end
+    end
+
+    local ctxName = contextData and contextData.name
+    if ctxName ~= nil then
+        if issecretvalue and issecretvalue(ctxName) then
+            return nil, ctxName, unit
+        end
+        if type(ctxName) == "string" and ctxName ~= "" then
+            return ctxName, ctxName, unit
+        end
+    end
+
+    if unit and UnitExists and UnitName then
+        local okEx, exists = pcall(UnitExists, unit)
+        if okEx and exists then
+            local okName, rawName = pcall(UnitName, unit)
+            if okName and rawName ~= nil then
+                if issecretvalue and issecretvalue(rawName) then
+                    return nil, rawName, unit
+                elseif type(rawName) == "string" and rawName ~= "" then
+                    return rawName, rawName, unit
+                end
+            end
+        end
+    end
+
+    return nil, nil, unit
 end
 
 function NS.OpenForQuest(questID, questTitle)
@@ -1620,28 +1662,60 @@ local function RegisterContextMenus()
             "MENU_UNIT_ENEMY_PLAYER",
             "MENU_UNIT_PLAYER",
             "MENU_UNIT_PARTY",
+            "MENU_UNIT_RAID",
             "MENU_UNIT_RAID_PLAYER",
             "MENU_UNIT_FOCUS",
             "MENU_UNIT_SELF",
             "MENU_UNIT_FRIEND",
+            "MENU_UNIT_BOSS",
+            "MENU_UNIT_PET",
+            "MENU_UNIT_OTHERPET",
+            "MENU_UNIT_OTHERBATTLEPET",
+            "MENU_UNIT_BATTLEPET",
+            "MENU_UNIT_VEHICLE",
+            "MENU_UNIT_ARENAENEMY",
         }
+
+        local seenTags = {}
+        for _, tag in ipairs(menuTags) do
+            seenTags[tag] = true
+        end
+
+        -- Also hook any additional UnitPopup menu tags registered by the client
+        if UnitPopupManager and type(UnitPopupManager.menus) == "table" then
+            for which in pairs(UnitPopupManager.menus) do
+                if type(which) == "string" and which ~= "" then
+                    local tag = "MENU_UNIT_" .. which
+                    if not seenTags[tag] then
+                        seenTags[tag] = true
+                        menuTags[#menuTags + 1] = tag
+                    end
+                end
+            end
+        end
 
         for _, tag in ipairs(menuTags) do
             Menu.ModifyMenu(tag, function(ownerRegion, rootDescription, contextData)
-                local name = ExtractContextName(contextData)
-                if not name then return end
+                local plainName, rawName, unit = ExtractContextName(ownerRegion, contextData, tag)
+                if not plainName and rawName == nil then return end
 
                 rootDescription:CreateDivider()
                 rootDescription:CreateTitle("MobSniper")
                 rootDescription:CreateButton("Copy Name", function()
-                    NS.ShowCopyName(name)
+                    local targetName = plainName or rawName
+                    if not plainName and unit and NS.GetBestUnitName then
+                        targetName = NS.GetBestUnitName(unit) or rawName
+                    end
+                    NS.ShowCopyName(targetName)
                 end)
 
-                local isWatched = NS.IsWatchedMob(name)
-                local watchLabel = isWatched and "Remove from MobSniper" or "Add to MobSniper"
-                rootDescription:CreateButton(watchLabel, function()
-                    NS.ToggleMob(name)
-                end)
+                if plainName then
+                    local isWatched = NS.IsWatchedMob(plainName)
+                    local watchLabel = isWatched and "Remove from MobSniper" or "Add to MobSniper"
+                    rootDescription:CreateButton(watchLabel, function()
+                        NS.ToggleMob(plainName)
+                    end)
+                end
             end)
         end
 
