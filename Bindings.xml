@@ -1,0 +1,5 @@
+<Bindings>
+    <Binding name="CLICK MobSniperTargetBtn:LeftButton" header="MOBSNIPER" category="ADDONS">
+        -- Bound directly to the secure MobSniper target button
+    </Binding>
+</Bindings>

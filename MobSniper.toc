@@ -1,0 +1,12 @@
+## Interface: 16001, 16000, 11508
+## AllowLoadGameType: standard, camelot
+## Title: MobSniper
+## Notes: Periodically scans, marks, and alerts on watched mobs; search by quest name, drop item, or mob name.
+## Author: MobSniper
+## Version: 1.0.0
+## SavedVariables: MobSniperDB
+## OptionalDeps: Questie, EllesmereUI, EllesmereUIQuestTracker
+
+Database.lua
+Core.lua
+UI.lua
