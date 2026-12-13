@@ -36,19 +36,24 @@ local function GetAccentColor()
 end
 
 local TAG_COLORS = {
-    ACTIVE = "|cff44ddff",
-    QUEST  = "|cffffd100",
-    ITEM   = "|cff44ff44",
-    MOB    = "|cffff8844",
-    CUSTOM = "|cffcc88ff",
-    PRESET = "|cff00ff88",
-    FAV    = "|cffffd100",
+    ACTIVE   = "|cff44ddff",
+    QUEST    = "|cffffd100",
+    ITEM     = "|cff44ff44",
+    MOB      = "|cffff8844",
+    OBJECT   = "|cff44ffcc",
+    CUSTOM   = "|cffcc88ff",
+    PRESET   = "|cff00ff88",
+    FAV      = "|cffffd100",
+    RECENT   = "|cff22ff77",
+    RECENT_O = "|cff44ffcc",
+    RECENT_W = "|cff66ccff",
 }
 
 local ICON_SNIPER = 132222
-local ICON_SKULL  = 137009
+local ICON_SKULL  = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8"
 local ICON_STAR   = 137002
 local ICON_BOOK   = 133738
+local ICON_OBJECT = 132594
 
 local currentMode = "ALL"
 local currentResults = {}
@@ -58,6 +63,7 @@ local subRowPool = {}
 local activeCheckboxes = {} -- { cb = CheckButton, mobName = string }
 local watchRows = {}
 local tabButtons = {}
+local optionCheckboxes = {} -- [dbKey] = CheckButton
 
 local flashTimer = 0
 local flashMobName = nil
@@ -65,11 +71,25 @@ local bannerTimer = 0
 local uiTickAccum = 0
 local searchDebounceTimer = nil
 
-local mainFrame, searchBox, searchPlaceholder, favSearchBtn, resultsScroll, resultsContent, watchScroll, watchContent, watchHeader, alertBanner, previewCard, copyFrame
+local mainFrame, searchBox, searchPlaceholder, favSearchBtn, resultsScroll, resultsContent, watchScroll, watchContent, watchHeader, alertBanner, previewCard, copyFrame, clearRecentBtn, tipText, mapToggleBtn, objGlowBtn, objPinBtn
 local UpdateTabVisuals
 local lastBtnModelKey = nil
+local lastBtnLoadTime = 0
+local lastBtnRetryCount = 0
 local activeResultModelRows = {} -- { frame = row, model = PlayerModel, fallback = Texture, npcID = number, topY = number, botY = number }
 local activeWatchModelRows = {}
+
+-- Side panel (3D Model + Live Zone Spawn Map) state
+local sideState = {
+    mode = "WATCH",   -- "WATCH" or "MOB"
+    locked = false,   -- when true, hovering other rows won't overwrite the inspected mob
+    mobName = nil,
+    npcID = nil,
+    objectID = nil,
+    isObject = false,
+    zones = {},       -- list of { uiMapID, zoneName, entries = {...}, spawnTotal = n }
+    zoneIdx = 1,
+}
 
 --------------------------------------------------------------------------------
 -- Flat Widget Helpers (EllesmereUI / ElvUI compatible)
@@ -209,48 +229,402 @@ StaticPopupDialogs["MOBSNIPER_SAVE_LIST"] = {
 }
 
 --------------------------------------------------------------------------------
--- 3D Creature / Player Portrait Helper
+-- 3D Creature / Player Portrait Helper (handles async OnModelLoaded & hidden->shown reloads)
 --------------------------------------------------------------------------------
-local function ApplyPortraitModel(model, fallbackTex, npcID, unit, zoom, camScale)
+local function ApplyModelCamera(model)
     if not model then return end
-    zoom = (zoom ~= nil) and zoom or 0.85
+    if model._msZoom ~= nil then
+        pcall(model.SetPortraitZoom, model, model._msZoom)
+    end
+    if model._msCamScale ~= nil then
+        pcall(model.SetCamDistanceScale, model, model._msCamScale)
+    end
+    if model._msFacing ~= nil then
+        pcall(model.SetFacing, model, model._msFacing)
+    end
+end
 
-    if NS.SafeUnitExists and NS.SafeUnitExists(unit) then
-        model:Show()
-        pcall(model.ClearModel, model)
-        local ok = pcall(model.SetUnit, model, unit)
-        if ok then
-            pcall(model.SetPortraitZoom, model, zoom)
-            if camScale then pcall(model.SetCamDistanceScale, model, camScale) end
-            if fallbackTex then fallbackTex:Hide() end
-            return true
+local function EnsureModelLoadedHook(model)
+    if not model or model._msHooked then return end
+    model._msHooked = true
+    model:HookScript("OnModelLoaded", function(self)
+        self._msLoaded = true
+        ApplyModelCamera(self)
+        if self._msFallback then
+            self._msFallback:Hide()
         end
+    end)
+end
+
+local function ApplyPortraitModel(model, fallbackTex, npcID, unit, zoom, camScale, facing)
+    if not model then return false end
+    zoom = (zoom ~= nil) and zoom or 0.70
+
+    local hasUnit = NS.SafeUnitExists and NS.SafeUnitExists(unit)
+    local hasNPC = (type(npcID) == "number" and npcID > 0)
+    if not hasUnit and not hasNPC then
+        model._msLoadSeq = (model._msLoadSeq or 0) + 1
+        model._msLoaded = false
+        model._msFallback = nil
+        model:Hide()
+        if fallbackTex then fallbackTex:Show() end
+        return false
     end
 
-    if npcID and type(npcID) == "number" and npcID > 0 then
-        model:Show()
-        pcall(model.ClearModel, model)
-        local ok = pcall(model.SetCreature, model, npcID)
-        if ok then
-            pcall(model.SetPortraitZoom, model, zoom)
-            if camScale then pcall(model.SetCamDistanceScale, model, camScale) end
-            if fallbackTex then fallbackTex:Hide() end
-            return true
-        end
-    end
+    EnsureModelLoadedHook(model)
+    model._msLoadSeq = (model._msLoadSeq or 0) + 1
+    local seq = model._msLoadSeq
+    model._msLoaded = false
+    model._msZoom = zoom
+    model._msCamScale = camScale
+    model._msFacing = facing
+    model._msFallback = fallbackTex
 
-    model:Hide()
+    local wasVisible = model:IsVisible()
+    model:Show()
+    -- Keep fallback visible until OnModelLoaded confirms the 3D asset is ready (prevents blank squares)
     if fallbackTex then fallbackTex:Show() end
-    return false
+
+    local function checkLoaded()
+        local okId, fileID = pcall(model.GetModelFileID, model)
+        if okId and type(fileID) == "number" and fileID > 0 then
+            model._msLoaded = true
+            ApplyModelCamera(model)
+            if fallbackTex then fallbackTex:Hide() end
+            return true
+        end
+        return false
+    end
+
+    local function loadNow(isRetry)
+        if model._msLoadSeq ~= seq or not model:IsShown() then return end
+        if isRetry and (model._msLoaded or checkLoaded()) then return end
+        pcall(model.ClearModel, model)
+        local ok = false
+        if hasUnit and NS.SafeUnitExists and NS.SafeUnitExists(unit) then
+            ok = pcall(model.SetUnit, model, unit)
+        elseif hasNPC then
+            ok = pcall(model.SetCreature, model, npcID)
+        end
+        if ok then
+            ApplyModelCamera(model)
+            -- If model was already cached in GPU memory, GetModelFileID returns non-nil immediately
+            if not checkLoaded() and not isRetry and C_Timer and C_Timer.After then
+                -- Right after /reload, WoW's PlayerModel viewport may ignore the very first SetCreature call
+                C_Timer.After(0.55, function() loadNow(true) end)
+            end
+        else
+            model:Hide()
+            if fallbackTex then fallbackTex:Show() end
+        end
+    end
+
+    if wasVisible or not (C_Timer and C_Timer.After) then
+        loadNow(false)
+    else
+        -- Defer 1 frame when transitioning hidden -> visible so PlayerModel viewport rect is finalized
+        C_Timer.After(0, function() loadNow(false) end)
+    end
+    return true
 end
 
 --------------------------------------------------------------------------------
--- Hover 3D Model Preview Card
+-- Docked Interactive Side Panel: Interactive 3D Model + Live Zone Spawn Map
 --------------------------------------------------------------------------------
+local PREVIEW_DEFAULT_FACING = 0
+local PREVIEW_DEFAULT_CAM = 1.25
+local PREVIEW_MIN_CAM = 0.55 -- ~2.3x zoomed in
+local PREVIEW_MAX_CAM = 2.40 -- ~0.5x zoomed out
+
+local function UpdatePreviewModelUI(card)
+    if not card then return end
+    local cam = card.camScale or PREVIEW_DEFAULT_CAM
+    local ratio = PREVIEW_DEFAULT_CAM / cam
+    if card.modelZoomLabel then
+        card.modelZoomLabel:SetText(string.format("%.1fx", ratio))
+    end
+end
+
+local function SetPreviewModelView(card, facing, camScale)
+    if not card or not card.model then return end
+    local TWO_PI = math.pi * 2
+    if facing ~= nil then
+        card.facing = facing % TWO_PI
+        card.model._msFacing = card.facing
+        pcall(card.model.SetFacing, card.model, card.facing)
+    end
+    if camScale ~= nil then
+        card.camScale = math.max(PREVIEW_MIN_CAM, math.min(PREVIEW_MAX_CAM, camScale))
+        card.model._msCamScale = card.camScale
+        pcall(card.model.SetCamDistanceScale, card.model, card.camScale)
+    end
+    UpdatePreviewModelUI(card)
+end
+
+local function RenderSidePanelState()
+    if not previewCard or not mainFrame then return end
+    if not mainFrame:IsShown() or not MobSniperDB or not MobSniperDB.showSidePanel then
+        previewCard:Hide()
+        return
+    end
+
+    previewCard:ClearAllPoints()
+    previewCard:SetPoint("TOPLEFT", mainFrame, "TOPRIGHT", 6, 0)
+    previewCard:Show()
+
+    local zones = sideState.zones or {}
+    if #zones == 0 then
+        sideState.zoneIdx = 1
+    elseif sideState.zoneIdx < 1 then
+        sideState.zoneIdx = #zones
+    elseif sideState.zoneIdx > #zones then
+        sideState.zoneIdx = 1
+    end
+
+    local curZone = zones[sideState.zoneIdx]
+
+    -- Top 3D preview header & model
+    if sideState.mode == "MOB" and sideState.mobName then
+        local hex = (NS.GetMobColorHex and NS.GetMobColorHex(sideState.mobName)) or "|cffffffff"
+        local tag = sideState.isObject and " |cff44ffcc[Object]|r" or (NS.DB and NS.DB.GetMobRankTag(sideState.mobName) or "")
+        local lockTag = sideState.locked and " |cff88ffaa[Pinned View]|r" or ""
+        previewCard.label:SetText(hex .. sideState.mobName .. "|r" .. tag .. lockTag)
+        local npcID = (not sideState.isObject) and (sideState.npcID or (NS.DB and NS.DB.GetMobNPCID(sideState.mobName))) or nil
+        if npcID and npcID > 0 then
+            previewCard.noModelText:Hide()
+            if previewCard.modelOverlay then previewCard.modelOverlay:Show() end
+            if previewCard._lastModelID ~= npcID or not previewCard.model:IsShown() then
+                previewCard._lastModelID = npcID
+                previewCard.facing = PREVIEW_DEFAULT_FACING
+                previewCard.camScale = PREVIEW_DEFAULT_CAM
+                ApplyPortraitModel(previewCard.model, nil, npcID, nil, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
+                UpdatePreviewModelUI(previewCard)
+            end
+        else
+            previewCard._lastModelID = nil
+            previewCard.model:Hide()
+            if previewCard.modelOverlay then previewCard.modelOverlay:Hide() end
+            if sideState.isObject then
+                previewCard.noModelText:SetText("|cff44ffccGround Object / Cache|r\n\nHover in-world to trigger Radar\n& auto-drop a 3D Waypoint Pin!\n\nClick any square below to pin.")
+            else
+                previewCard.noModelText:SetText("Custom target (no 3D model)")
+            end
+            previewCard.noModelText:Show()
+        end
+    else
+        local watchList = NS.GetWatchList()
+        local count = watchList and #watchList or 0
+        local leadMob = (NS.lastSpottedMob and NS.IsWatchedMob(NS.lastSpottedMob.name) and NS.lastSpottedMob.name)
+            or (watchList and watchList[1])
+        previewCard.label:SetText(string.format("|cff00ff88Watch List Map|r |cffaaaaaa(%d mob%s)|r", count, count == 1 and "" or "s"))
+        local leadID = leadMob and (NS.DB and NS.DB.GetMobNPCID(leadMob))
+        if leadID and leadID > 0 then
+            previewCard.noModelText:Hide()
+            if previewCard.modelOverlay then previewCard.modelOverlay:Show() end
+            if previewCard._lastModelID ~= leadID or not previewCard.model:IsShown() then
+                previewCard._lastModelID = leadID
+                previewCard.facing = PREVIEW_DEFAULT_FACING
+                previewCard.camScale = PREVIEW_DEFAULT_CAM
+                ApplyPortraitModel(previewCard.model, nil, leadID, nil, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
+                UpdatePreviewModelUI(previewCard)
+            end
+        else
+            previewCard._lastModelID = nil
+            previewCard.model:Hide()
+            if previewCard.modelOverlay then previewCard.modelOverlay:Hide() end
+            previewCard.noModelText:SetText(count == 0 and "Add mobs or hover any result\nto see 3D model & spawn map" or "Hover a mob to inspect 3D model")
+            previewCard.noModelText:Show()
+        end
+    end
+
+    -- Zone switcher bar
+    if curZone then
+        local zTitle = curZone.zoneName or "Unknown Zone"
+        if #zones > 1 then
+            zTitle = string.format("%s (%d/%d)", zTitle, sideState.zoneIdx, #zones)
+            previewCard.prevZoneBtn:SetAlpha(1)
+            previewCard.nextZoneBtn:SetAlpha(1)
+        else
+            previewCard.prevZoneBtn:SetAlpha(0.35)
+            previewCard.nextZoneBtn:SetAlpha(0.35)
+        end
+        previewCard.zoneLabel:SetText(zTitle)
+    else
+        previewCard.zoneLabel:SetText("No spawn zones")
+        previewCard.prevZoneBtn:SetAlpha(0.35)
+        previewCard.nextZoneBtn:SetAlpha(0.35)
+    end
+
+    -- Render live Blizzard zone mini-map
+    if previewCard.miniMap then
+        if curZone and curZone.uiMapID and curZone.uiMapID > 0 then
+            local pinLabel = (sideState.mode == "MOB" and sideState.mobName) or "MobSniper Watch List"
+            previewCard.miniMap:RenderMap(curZone.uiMapID, curZone.entries, "No map coordinates", pinLabel)
+        else
+            local msg = (sideState.mode == "MOB" and sideState.mobName)
+                and "No QuestieDB spawn coords for this mob"
+                or "Add mobs to your Watch List\nto see color-coded spawn locations"
+            previewCard.miniMap:RenderMap(nil, nil, msg)
+        end
+    end
+
+    -- Spawn summary line (Zone name, spawn count, nearest coords + yard distance)
+    if curZone then
+        if sideState.mode == "MOB" and sideState.mobName then
+            local pMap, px, py
+            if NS.DB and NS.DB.GetPlayerMapCoords then
+                pMap, px, py = NS.DB.GetPlayerMapCoords()
+            end
+            local data = NS.DB and (NS.DB.GetSpawnData and NS.DB.GetSpawnData(sideState.mobName, sideState.npcID, sideState.objectID) or NS.DB.GetMobSpawnData(sideState.mobName, sideState.npcID))
+            local nearest = data and NS.DB.FindNearestSpawn(data, pMap, px, py)
+            local nearTxt = "Click map to pin"
+            if nearest then
+                local ydTxt = nearest.yards and string.format(" (~%d yds)", nearest.yards) or ""
+                nearTxt = string.format("Nearest: %.1f, %.1f%s", nearest.x, nearest.y, ydTxt)
+            end
+            previewCard.infoLabel:SetText(string.format("|cffdddddd%s|r • %d spawn%s\n|cff44ddff%s|r", curZone.zoneName or "Zone", curZone.spawnTotal or 0, (curZone.spawnTotal == 1) and "" or "s", nearTxt))
+        else
+            local nMobs = curZone.entries and #curZone.entries or 0
+            previewCard.infoLabel:SetText(string.format("|cffdddddd%s|r • %d target%s (%d spawns)\n|cff888888Scroll: Zoom • Drag: Pan • Click: Pin|r", curZone.zoneName or "Zone", nMobs, nMobs == 1 and "" or "s", curZone.spawnTotal or 0))
+        end
+    else
+        previewCard.infoLabel:SetText("|cff888888Hover a mob or object • Click map to pin|r")
+    end
+end
+
+local function BuildWatchListZoneList()
+    local watchList = NS.GetWatchList()
+    if not watchList or #watchList == 0 or not NS.DB or not NS.DB.HasQuestie() then
+        return {}
+    end
+    local byMap = {}
+    local zones = {}
+    local pMap = NS.DB.GetPlayerMapCoords()
+
+    for _, mobName in ipairs(watchList) do
+        local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName) or NS.DB.GetMobSpawnData(mobName)
+        if data and data.zones then
+            local r, g, b = NS.GetMobColor(mobName)
+            local isObj = data.isObject or (NS.IsObjectTarget and NS.IsObjectTarget(mobName))
+            for _, z in ipairs(data.zones) do
+                if z.uiMapID and z.uiMapID > 0 and z.hasCoords then
+                    local zBucket = byMap[z.uiMapID]
+                    if not zBucket then
+                        zBucket = {
+                            uiMapID = z.uiMapID,
+                            zoneName = z.zoneName,
+                            entries = {},
+                            spawnTotal = 0,
+                            isPlayerZone = (z.uiMapID == pMap),
+                        }
+                        byMap[z.uiMapID] = zBucket
+                        zones[#zones + 1] = zBucket
+                    end
+                    zBucket.entries[#zBucket.entries + 1] = {
+                        mobName = mobName,
+                        r = r, g = g, b = b,
+                        isObject = isObj,
+                        spawns = z.spawns,
+                        waypoints = z.waypoints,
+                    }
+                    zBucket.spawnTotal = zBucket.spawnTotal + #z.spawns
+                end
+            end
+        end
+    end
+
+    table.sort(zones, function(a, b)
+        if a.isPlayerZone ~= b.isPlayerZone then return a.isPlayerZone end
+        if #a.entries ~= #b.entries then return #a.entries > #b.entries end
+        return a.spawnTotal > b.spawnTotal
+    end)
+    return zones
+end
+
+local function ShowWatchListMap()
+    sideState.mode = "WATCH"
+    sideState.locked = false
+    sideState.mobName = nil
+    sideState.npcID = nil
+    sideState.objectID = nil
+    sideState.isObject = false
+    sideState.zones = BuildWatchListZoneList()
+    sideState.zoneIdx = 1
+    RenderSidePanelState()
+end
+NS.RefreshSideMap = function()
+    if not mainFrame or not mainFrame:IsShown() then return end
+    if sideState.mode == "WATCH" then
+        ShowWatchListMap()
+    else
+        RenderSidePanelState()
+    end
+end
+
+local function ShowMobPreview(mobName, npcID, objectID, isObject, forceLock)
+    if not previewCard or not mainFrame or not mobName or mobName == "" then return end
+    if not MobSniperDB or not MobSniperDB.showSidePanel then return end
+    if sideState.locked and not forceLock then return end
+
+    local resolvedIsObj = isObject or (objectID ~= nil and objectID > 0) or (NS.IsObjectTarget and NS.IsObjectTarget(mobName))
+    sideState.mode = "MOB"
+    if forceLock ~= nil then
+        sideState.locked = forceLock and true or false
+    end
+    sideState.mobName = mobName
+    sideState.npcID = (not resolvedIsObj) and (npcID or (NS.DB and NS.DB.GetMobNPCID(mobName))) or nil
+    sideState.objectID = objectID or (resolvedIsObj and NS.DB and NS.DB.GetObjectIDByName and NS.DB.GetObjectIDByName(mobName)) or nil
+    sideState.isObject = resolvedIsObj and true or false
+    sideState.zones = {}
+    sideState.zoneIdx = 1
+
+    if NS.DB and NS.DB.HasQuestie() then
+        local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, sideState.npcID, sideState.objectID)
+            or NS.DB.GetMobSpawnData(mobName, sideState.npcID)
+        if data and data.zones then
+            if data.isObject then sideState.isObject = true end
+            local r, g, b = NS.GetMobColor(mobName)
+            local pMap = NS.DB.GetPlayerMapCoords()
+            for _, z in ipairs(data.zones) do
+                if z.hasCoords then
+                    sideState.zones[#sideState.zones + 1] = {
+                        uiMapID = z.uiMapID,
+                        zoneName = z.zoneName,
+                        spawnTotal = #z.spawns,
+                        isPlayerZone = (z.uiMapID == pMap),
+                        entries = {
+                            {
+                                mobName = mobName,
+                                r = r, g = g, b = b,
+                                isObject = sideState.isObject,
+                                spawns = z.spawns,
+                                waypoints = z.waypoints,
+                            },
+                        },
+                    }
+                end
+            end
+            table.sort(sideState.zones, function(a, b)
+                if a.isPlayerZone ~= b.isPlayerZone then return a.isPlayerZone end
+                return a.spawnTotal > b.spawnTotal
+            end)
+        end
+    end
+
+    RenderSidePanelState()
+end
+
+local function HideMobPreview()
+    -- Keep side panel docked & interactive while mainFrame is open; only hide when mainFrame closes
+    if previewCard and (not mainFrame or not mainFrame:IsShown()) then
+        previewCard:Hide()
+    end
+end
+
 local function CreatePreviewCard()
     local p = CreateFrame("Frame", "MobSniperPreviewCard", UIParent, "BackdropTemplate")
-    p:SetSize(244, 296)
-    p:SetFrameStrata("DIALOG")
+    p:SetSize(280, 580)
+    p:SetFrameStrata("MEDIUM")
     SetFlatBackdrop(p, BG_MAIN, BORDER_SOFT)
 
     local accent = p:CreateTexture(nil, "OVERLAY")
@@ -260,55 +634,203 @@ local function CreatePreviewCard()
     local r, g, b = GetAccentColor()
     accent:SetColorTexture(r, g, b, 1)
 
-    local m = CreateFrame("PlayerModel", nil, p)
-    m:SetSize(224, 236)
-    m:SetPoint("TOP", p, "TOP", 0, -10)
-    p.model = m
-
     local label = p:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    label:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 8, 10)
-    label:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -8, 10)
+    label:SetPoint("TOPLEFT", p, "TOPLEFT", 10, -10)
+    label:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -10)
     label:SetJustifyH("CENTER")
-    label:SetWordWrap(true)
+    label:SetWordWrap(false)
     p.label = label
 
-    p.facing = 0
-    local TWO_PI = math.pi * 2
+    local modelWrap = CreateFrame("Frame", nil, p, "BackdropTemplate")
+    modelWrap:SetSize(258, 224)
+    modelWrap:SetPoint("TOP", p, "TOP", 0, -30)
+    SetFlatBackdrop(modelWrap, BG_PANEL, BORDER_DIM)
 
-    m:SetScript("OnModelLoaded", function(self)
-        p.facing = 0
-        pcall(self.SetFacing, self, 0)
+    local m = CreateFrame("PlayerModel", nil, modelWrap)
+    m:SetPoint("TOPLEFT", modelWrap, "TOPLEFT", 4, -4)
+    m:SetPoint("BOTTOMRIGHT", modelWrap, "BOTTOMRIGHT", -4, 4)
+    m:EnableMouse(true)
+    m:EnableMouseWheel(true)
+    p.model = m
+
+    -- Sleek overlay controls rendered above the 3D PlayerModel canvas
+    local modelOverlay = CreateFrame("Frame", nil, modelWrap)
+    modelOverlay:SetAllPoints(modelWrap)
+    modelOverlay:SetFrameLevel(m:GetFrameLevel() + 6)
+    modelOverlay:EnableMouse(false)
+    p.modelOverlay = modelOverlay
+
+    local mZoomBadge = CreateFrame("Frame", nil, modelOverlay, "BackdropTemplate")
+    mZoomBadge:SetSize(40, 16)
+    mZoomBadge:SetPoint("TOPLEFT", modelOverlay, "TOPLEFT", 6, -6)
+    SetFlatBackdrop(mZoomBadge, { 0.04, 0.045, 0.06, 0.80 }, BORDER_DIM)
+    local mZoomTxt = mZoomBadge:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    mZoomTxt:SetPoint("CENTER")
+    mZoomTxt:SetText("1.0x")
+    p.modelZoomLabel = mZoomTxt
+
+    local mHint = modelOverlay:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    mHint:SetPoint("BOTTOMLEFT", modelOverlay, "BOTTOMLEFT", 7, 6)
+    mHint:SetText("Drag: Rotate • Scroll: Zoom")
+    mHint:SetAlpha(0.75)
+
+    local mResetBtn = CreateFlatButton(modelOverlay, 24, 16, "1x")
+    mResetBtn:SetPoint("BOTTOMRIGHT", modelOverlay, "BOTTOMRIGHT", -6, 5)
+    mResetBtn:SetScript("OnClick", function()
+        SetPreviewModelView(p, PREVIEW_DEFAULT_FACING, PREVIEW_DEFAULT_CAM)
     end)
 
-    p:SetScript("OnUpdate", function(self, elapsed)
-        self.facing = (self.facing + elapsed * 0.85) % TWO_PI
-        pcall(self.model.SetFacing, self.model, self.facing)
+    local mZoomOutBtn = CreateFlatButton(modelOverlay, 16, 16, "-")
+    mZoomOutBtn:SetPoint("RIGHT", mResetBtn, "LEFT", -2, 0)
+    mZoomOutBtn:SetScript("OnClick", function()
+        SetPreviewModelView(p, nil, (p.camScale or PREVIEW_DEFAULT_CAM) * 1.15)
+    end)
+
+    local mZoomInBtn = CreateFlatButton(modelOverlay, 16, 16, "+")
+    mZoomInBtn:SetPoint("RIGHT", mZoomOutBtn, "LEFT", -2, 0)
+    mZoomInBtn:SetScript("OnClick", function()
+        SetPreviewModelView(p, nil, (p.camScale or PREVIEW_DEFAULT_CAM) / 1.15)
+    end)
+
+    local noModel = modelWrap:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    noModel:SetPoint("CENTER", modelWrap, "CENTER", 0, 0)
+    noModel:SetWidth(236)
+    noModel:SetJustifyH("CENTER")
+    noModel:Hide()
+    p.noModelText = noModel
+
+    -- Section divider & Zone navigation bar
+    local mapTitle = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    mapTitle:SetPoint("TOPLEFT", modelWrap, "BOTTOMLEFT", 0, -10)
+    mapTitle:SetText("|cff00ff88Spawn Locations|r")
+
+    local prevZoneBtn = CreateFlatButton(p, 20, 18, "<")
+    prevZoneBtn:SetPoint("TOPLEFT", mapTitle, "BOTTOMLEFT", 0, -5)
+    prevZoneBtn:SetScript("OnClick", function()
+        if #sideState.zones > 1 then
+            sideState.zoneIdx = sideState.zoneIdx - 1
+            RenderSidePanelState()
+        end
+    end)
+    p.prevZoneBtn = prevZoneBtn
+
+    local nextZoneBtn = CreateFlatButton(p, 20, 18, ">")
+    nextZoneBtn:SetPoint("TOPRIGHT", modelWrap, "BOTTOMRIGHT", 0, -28)
+    nextZoneBtn:SetScript("OnClick", function()
+        if #sideState.zones > 1 then
+            sideState.zoneIdx = sideState.zoneIdx + 1
+            RenderSidePanelState()
+        end
+    end)
+    p.nextZoneBtn = nextZoneBtn
+
+    local zoneLabel = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    zoneLabel:SetPoint("LEFT", prevZoneBtn, "RIGHT", 4, 0)
+    zoneLabel:SetPoint("RIGHT", nextZoneBtn, "LEFT", -4, 0)
+    zoneLabel:SetJustifyH("CENTER")
+    zoneLabel:SetWordWrap(false)
+    p.zoneLabel = zoneLabel
+
+    -- Live Blizzard Zone Mini-Map (exact 3:2 WoW map aspect ratio: 258 x 172)
+    if NS.Map and NS.Map.CreateMiniMapWidget then
+        local miniMap = NS.Map.CreateMiniMapWidget(p, 258, 172)
+        miniMap:SetPoint("TOPLEFT", prevZoneBtn, "BOTTOMLEFT", 0, -6)
+        p.miniMap = miniMap
+    end
+
+    local infoLabel = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    infoLabel:SetPoint("TOPLEFT", p.miniMap or prevZoneBtn, "BOTTOMLEFT", 0, -8)
+    infoLabel:SetPoint("TOPRIGHT", p.miniMap or nextZoneBtn, "BOTTOMRIGHT", 0, -8)
+    infoLabel:SetJustifyH("CENTER")
+    infoLabel:SetWordWrap(true)
+    p.infoLabel = infoLabel
+
+    -- Bottom action buttons: Pin Nearest | World Map | Watch Map
+    local pinNearestBtn = CreateFlatButton(p, 84, 24, "Pin Nearest")
+    pinNearestBtn:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 11, 14)
+    pinNearestBtn:SetScript("OnClick", function()
+        if not NS.Map then return end
+        if sideState.mode == "MOB" and sideState.mobName then
+            NS.Map.PinNearestForMob(sideState.mobName, sideState.npcID, sideState.objectID)
+        else
+            local curZone = sideState.zones[sideState.zoneIdx]
+            NS.Map.PinNearestFromWatchList(curZone and curZone.uiMapID)
+        end
+    end)
+
+    local openMapBtn = CreateFlatButton(p, 84, 24, "World Map")
+    openMapBtn:SetPoint("LEFT", pinNearestBtn, "RIGHT", 3, 0)
+    openMapBtn:SetScript("OnClick", function()
+        if not NS.Map then return end
+        local curZone = sideState.zones[sideState.zoneIdx]
+        local zMapID = curZone and curZone.uiMapID
+        local viewX, viewY
+        if p.miniMap and p.miniMap.GetViewCenterCoords then
+            viewX, viewY = p.miniMap:GetViewCenterCoords()
+        end
+        NS.Map.OpenWorldMapToMob(sideState.mobName, sideState.npcID, zMapID, sideState.objectID, viewX, viewY)
+    end)
+
+    local watchMapBtn = CreateFlatButton(p, 84, 24, "Watch Map")
+    watchMapBtn:SetPoint("LEFT", openMapBtn, "RIGHT", 3, 0)
+    watchMapBtn:SetScript("OnClick", function()
+        ShowWatchListMap()
+    end)
+
+    p.facing = PREVIEW_DEFAULT_FACING
+    p.camScale = PREVIEW_DEFAULT_CAM
+    p._draggingModel = false
+    p._dragStartX = 0
+    p._dragStartFacing = PREVIEW_DEFAULT_FACING
+
+    -- Left-drag horizontally to rotate the standing 3D model; Right-click to reset rotation & zoom
+    m:SetScript("OnMouseDown", function(self, button)
+        if button == "LeftButton" then
+            p._draggingModel = true
+            local cx = GetCursorPosition and GetCursorPosition() or 0
+            p._dragStartX = cx
+            p._dragStartFacing = p.facing or PREVIEW_DEFAULT_FACING
+        elseif button == "RightButton" then
+            SetPreviewModelView(p, PREVIEW_DEFAULT_FACING, PREVIEW_DEFAULT_CAM)
+        end
+    end)
+
+    m:SetScript("OnMouseUp", function(self, button)
+        if button == "LeftButton" then
+            p._draggingModel = false
+        end
+    end)
+
+    m:SetScript("OnMouseWheel", function(self, delta)
+        if not delta or delta == 0 then return end
+        local cur = p.camScale or PREVIEW_DEFAULT_CAM
+        local nextCam = (delta > 0) and (cur / 1.12) or (cur * 1.12)
+        SetPreviewModelView(p, nil, nextCam)
+    end)
+
+    -- WoW wipes a PlayerModel's 3D scene when its parent hides; reset cache so reopening reloads cleanly
+    p:SetScript("OnHide", function(self)
+        self._draggingModel = false
+        self._lastModelID = nil
+    end)
+
+    p:SetScript("OnUpdate", function(self)
+        if not self._draggingModel then return end
+        if not (self.model and self.model:IsShown()) or (IsMouseButtonDown and not IsMouseButtonDown("LeftButton")) then
+            self._draggingModel = false
+            return
+        end
+        if GetCursorPosition then
+            local cx = GetCursorPosition()
+            local effScale = (self.model.GetEffectiveScale and self.model:GetEffectiveScale()) or 1
+            if effScale <= 0 then effScale = 1 end
+            local dx = (cx - self._dragStartX) / effScale
+            SetPreviewModelView(self, self._dragStartFacing + dx * 0.016, nil)
+        end
     end)
 
     p:Hide()
     previewCard = p
-end
-
-local function ShowMobPreview(mobName, npcID)
-    if not previewCard or not mainFrame then return end
-    npcID = npcID or (NS.DB and NS.DB.GetMobNPCID(mobName))
-    if not npcID then
-        previewCard:Hide()
-        return
-    end
-    previewCard:ClearAllPoints()
-    previewCard:SetPoint("TOPLEFT", mainFrame, "TOPRIGHT", 6, 0)
-    previewCard.label:SetText(mobName .. (NS.DB and NS.DB.GetMobRankTag(mobName) or ""))
-    previewCard.facing = 0
-    previewCard:Show()
-    ApplyPortraitModel(previewCard.model, nil, npcID, nil, 0, 1.25)
-    pcall(previewCard.model.SetFacing, previewCard.model, 0)
-end
-
-local function HideMobPreview()
-    if previewCard then
-        previewCard:Hide()
-    end
 end
 
 --------------------------------------------------------------------------------
@@ -399,14 +921,35 @@ local function CreateAlertBanner()
     alertBanner = b
 end
 
-function NS.ShowAlertBanner(mobName, npcID, unit)
+function NS.HideAlertBanner()
+    bannerTimer = 0
+    if alertBanner then
+        alertBanner:Hide()
+    end
+end
+
+function NS.ShowAlertBanner(mobName, npcID, unit, isObject)
     if not alertBanner then return end
-    alertBanner.title:SetText("|cff22ff77FOUND:|r |cffffffff" .. tostring(mobName) .. "|r")
+    if MobSniperDB and MobSniperDB.showBanner == false then
+        alertBanner:Hide()
+        return
+    end
     alertBanner:SetAlpha(1)
     bannerTimer = 3.5
     alertBanner:Show()
-    local resolvedID = npcID or (NS.DB and NS.DB.GetMobNPCID(mobName))
-    ApplyPortraitModel(alertBanner.model, alertBanner.skull, resolvedID, unit, 0.85)
+    if isObject then
+        alertBanner.title:SetText("|cff44ffccOBJECT:|r |cffffffff" .. tostring(mobName) .. "|r")
+        alertBanner.hint:SetText("|cffbbbbbb3D ground waypoint pinned — look for glowing outline|r")
+        alertBanner.skull:SetTexture(ICON_OBJECT)
+        alertBanner.model:Hide()
+        alertBanner.skull:Show()
+    else
+        alertBanner.title:SetText("|cff22ff77FOUND:|r |cffffffff" .. tostring(mobName) .. "|r")
+        alertBanner.hint:SetText("|cffbbbbbbClick SNIPE or press keybind to target & ping|r")
+        alertBanner.skull:SetTexture(ICON_SKULL)
+        local resolvedID = npcID or (NS.DB and NS.DB.GetMobNPCID(mobName))
+        ApplyPortraitModel(alertBanner.model, alertBanner.skull, resolvedID, unit, 0.70, 1.05)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -416,22 +959,47 @@ local function UpdateButtonPortrait(mobName, npcID, unit)
     local btn = NS.targetBtn
     if not btn or not btn.model then return end
 
+    if mobName and NS.IsObjectTarget and NS.IsObjectTarget(mobName) then
+        lastBtnModelKey = nil
+        lastBtnRetryCount = 0
+        btn.model._msLoaded = false
+        btn.model:Hide()
+        btn.icon:SetTexture(ICON_OBJECT)
+        btn.icon:Show()
+        return
+    end
+
     local resolvedID = npcID or (mobName and NS.DB and NS.DB.GetMobNPCID(mobName))
+    if mobName and resolvedID and NS.DB and NS.DB.RememberMobNPCID then
+        NS.DB.RememberMobNPCID(mobName, resolvedID)
+    end
     local liveUnit = (NS.SafeUnitExists and NS.SafeUnitExists(unit)) and unit or nil
     local key = tostring(liveUnit or "") .. ":" .. tostring(resolvedID or "")
 
     if key == ":" then
         if lastBtnModelKey ~= nil then
             lastBtnModelKey = nil
+            lastBtnRetryCount = 0
+            btn.model._msLoaded = false
             btn.model:Hide()
             btn.icon:Show()
         end
         return
     end
 
-    if key ~= lastBtnModelKey then
+    local now = GetTime and GetTime() or 0
+    local needsReload = (key ~= lastBtnModelKey) or (not btn.model:IsShown())
+    if not needsReload and not btn.model._msLoaded and btn.icon:IsShown() and (now - lastBtnLoadTime) >= 1.2 and lastBtnRetryCount < 6 then
+        needsReload = true
+        lastBtnRetryCount = lastBtnRetryCount + 1
+    elseif key ~= lastBtnModelKey then
+        lastBtnRetryCount = 0
+    end
+
+    if needsReload then
         lastBtnModelKey = key
-        ApplyPortraitModel(btn.model, btn.icon, resolvedID, liveUnit, 0.85)
+        lastBtnLoadTime = now
+        ApplyPortraitModel(btn.model, btn.icon, resolvedID, liveUnit, 0.70, 1.05)
     end
 end
 
@@ -616,8 +1184,26 @@ local function CreateTargetButton()
             uiTickAccum = 0
             if NS.lastSpottedMob and not NS.currentNearbyMob and flashTimer <= 0 then
                 NS.UpdateButtonVisuals()
+            elseif not NS.currentNearbyMob and flashTimer <= 0 and self.icon and self.icon:IsShown() and self.model and not self.model._msLoaded and lastBtnRetryCount < 6 then
+                local list = NS.GetWatchList and NS.GetWatchList()
+                if list and #list > 0 and not (NS.IsObjectTarget and NS.IsObjectTarget(list[1])) then
+                    NS.UpdateButtonVisuals()
+                end
             end
         end
+    end)
+
+    btn:SetScript("OnHide", function()
+        lastBtnModelKey = nil
+        lastBtnRetryCount = 0
+        if btn.model then btn.model._msLoaded = false end
+    end)
+
+    btn:SetScript("OnShow", function()
+        lastBtnModelKey = nil
+        lastBtnRetryCount = 0
+        if btn.model then btn.model._msLoaded = false end
+        NS.UpdateButtonVisuals()
     end)
 
     if MobSniperDB.showButton then
@@ -628,6 +1214,15 @@ local function CreateTargetButton()
 
     NS.targetBtn = btn
     NS.UpdateButtonVisuals()
+    -- Retry portrait if 3D viewport or QuestieDB wasn't ready on frame 0 of PLAYER_LOGIN
+    if C_Timer and C_Timer.After then
+        C_Timer.After(2.5, function()
+            if not (btn.model and btn.model._msLoaded) then
+                lastBtnModelKey = nil
+                NS.UpdateButtonVisuals()
+            end
+        end)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -679,6 +1274,10 @@ local function GetHeaderRow(idx)
     row.setBtn = CreateFlatButton(row, 38, 22, "Set")
     row.setBtn:SetPoint("RIGHT", row, "RIGHT", -5, 0)
 
+    row.pinBtn = CreateFlatButton(row, 28, 22, "Pin")
+    row.pinBtn:SetPoint("RIGHT", row.addBtn, "LEFT", -4, 0)
+    row.pinBtn:Hide()
+
     row.delBtn = CreateFlatButton(row, 22, 22, "x")
     row.delBtn:SetPoint("RIGHT", row, "RIGHT", -5, 0)
     row.delBtn:Hide()
@@ -709,9 +1308,12 @@ local function GetSubRow(idx)
     sub.model:SetPoint("LEFT", sub.cb, "RIGHT", 4, 0)
     sub.model:Hide()
 
+    sub.pinBtn = CreateFlatButton(sub, 30, 19, "Pin")
+    sub.pinBtn:SetPoint("RIGHT", sub, "RIGHT", -6, 0)
+
     sub.label = sub:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     sub.label:SetPoint("LEFT", sub.icon, "RIGHT", 7, 0)
-    sub.label:SetPoint("RIGHT", sub, "RIGHT", -8, 0)
+    sub.label:SetPoint("RIGHT", sub.pinBtn, "LEFT", -6, 0)
     sub.label:SetJustifyH("LEFT")
     sub.label:SetWordWrap(false)
 
@@ -728,7 +1330,7 @@ end
 local function UpdateFavStarButton()
     if not favSearchBtn or not searchBox then return end
     local q = searchBox:GetText() or ""
-    local searchMode = (currentMode == "SAVED") and "ALL" or currentMode
+    local searchMode = (currentMode == "SAVED" or currentMode == "RECENT") and "ALL" or currentMode
     if NS.IsFavoriteSearch(q, searchMode) then
         favSearchBtn:SetText("|cffffd100*|r")
         favSearchBtn:SetSelected(true)
@@ -736,6 +1338,70 @@ local function UpdateFavStarButton()
         favSearchBtn:SetText("|cffaaaaaa*|r")
         favSearchBtn:SetSelected(false)
     end
+end
+
+local function FormatEpochAgo(ts)
+    if type(ts) ~= "number" or ts <= 0 then return "" end
+    local now = time and time() or math.floor(GetTime and GetTime() or 0)
+    local diff = math.max(0, now - ts)
+    if diff < 60 then return diff .. "s ago"
+    elseif diff < 3600 then return math.floor(diff / 60) .. "m ago"
+    elseif diff < 86400 then return math.floor(diff / 3600) .. "h ago"
+    end
+    return math.floor(diff / 86400) .. "d ago"
+end
+
+local function BuildRecentResults(filterLower)
+    local items = {}
+    local list = NS.GetRecentSnipes and NS.GetRecentSnipes() or {}
+    local hasFilter = (filterLower ~= nil and filterLower ~= "")
+
+    for idx, rec in ipairs(list) do
+        local name = rec.name or ""
+        local zone = rec.zone or ""
+        local match = not hasFilter
+            or string.find(string.lower(name), filterLower, 1, true)
+            or string.find(string.lower(zone), filterLower, 1, true)
+        if match and name ~= "" then
+            local parts = {}
+            if zone ~= "" then
+                if rec.x and rec.y then
+                    parts[#parts + 1] = string.format("%s (%.1f, %.1f)", zone, rec.x, rec.y)
+                else
+                    parts[#parts + 1] = zone
+                end
+            end
+            local ago = FormatEpochAgo(rec.time)
+            if ago ~= "" then parts[#parts + 1] = ago end
+            if rec.kind == "spotted" and (rec.count or 0) > 1 then
+                parts[#parts + 1] = "Spotted " .. rec.count .. "x"
+            end
+            if rec.source then
+                parts[#parts + 1] = "via " .. rec.source
+            end
+
+            local isSpotted = (rec.kind == "spotted")
+            local isObj = (rec.kind == "object") or rec.isObject
+            local kindKey = isObj and "RECENT_O" or (isSpotted and "RECENT" or "RECENT_W")
+            local tagTxt = isObj and "Object" or (isSpotted and "Spotted" or "Recent")
+            items[#items + 1] = {
+                kind = kindKey,
+                tag = tagTxt,
+                title = name,
+                subtitle = (#parts > 0) and table.concat(parts, " • ") or (isObj and "Ground object / cache" or "Recently tracked mob"),
+                mobs = { name },
+                npcID = rec.npcID,
+                isObject = isObj and true or false,
+                recentIdx = idx,
+                spotUiMapID = rec.uiMapID,
+                spotX = rec.x,
+                spotY = rec.y,
+                icon = isObj and ICON_OBJECT or ((NS.DB and NS.DB.GetMobIcon(name)) or ICON_SNIPER),
+            }
+        end
+    end
+
+    return items
 end
 
 local function BuildSavedResults()
@@ -790,7 +1456,7 @@ local function UpdateScrollModels(scrollFrame, modelRows)
         if inView then
             if entry.model._loadedNPCID ~= entry.npcID or not entry.model:IsShown() then
                 entry.model._loadedNPCID = entry.npcID
-                ApplyPortraitModel(entry.model, entry.fallback, entry.npcID, nil, 0.85)
+                ApplyPortraitModel(entry.model, entry.fallback, entry.npcID, nil, 0.70, 1.05)
             end
         else
             entry.model:Hide()
@@ -829,12 +1495,16 @@ local function RenderResults()
         row.sub:SetText(item.subtitle or "")
 
         row.delBtn:Hide()
+        row.pinBtn:Hide()
         row.addBtn:Show()
         row.setBtn:Show()
         row.setBtn:ClearAllPoints()
         row.setBtn:SetPoint("RIGHT", row, "RIGHT", -5, 0)
         row.addBtn:ClearAllPoints()
         row.addBtn:SetPoint("RIGHT", row, "RIGHT", -46, 0)
+        row.clickArea:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -92, 2)
+        row.title:SetPoint("RIGHT", row, "RIGHT", -94, 0)
+        row.sub:SetPoint("RIGHT", row, "RIGHT", -94, 0)
 
         if isFav then
             row.expandBtn:Hide()
@@ -867,16 +1537,22 @@ local function RenderResults()
                 NS.RefreshCurrentView()
             end)
         elseif isMulti then
-            row.expandBtn:Show()
+            local hasMobs = type(item.mobs) == "table" and #item.mobs > 0
             row.directCB:Hide()
-            row.expandBtn:SetText(isExpanded and "v" or ">")
+            if hasMobs or isPreset then
+                row.expandBtn:Show()
+                row.expandBtn:SetText(isExpanded and "v" or ">")
 
-            local function ToggleExpand()
-                expandedKeys[rowKey] = not expandedKeys[rowKey]
-                RenderResults()
+                local function ToggleExpand()
+                    expandedKeys[rowKey] = not expandedKeys[rowKey]
+                    RenderResults()
+                end
+                row.expandBtn:SetScript("OnClick", ToggleExpand)
+                row.clickArea:SetScript("OnClick", ToggleExpand)
+            else
+                row.expandBtn:Hide()
+                row.clickArea:SetScript("OnClick", nil)
             end
-            row.expandBtn:SetScript("OnClick", ToggleExpand)
-            row.clickArea:SetScript("OnClick", ToggleExpand)
             row.clickArea:SetScript("OnEnter", function()
                 row:SetBackdropColor(BG_ROW_HL[1], BG_ROW_HL[2], BG_ROW_HL[3], BG_ROW_HL[4])
                 HideMobPreview()
@@ -906,7 +1582,7 @@ local function RenderResults()
                     NS.DeleteWatchListPreset(item.presetIdx)
                     NS.RefreshCurrentView()
                 end)
-            else
+            elseif hasMobs then
                 row.addBtn:SetSize(40, 22)
                 row.addBtn:SetText("+All")
                 row.setBtn:SetText("Set")
@@ -920,15 +1596,67 @@ local function RenderResults()
                     local added = NS.AddMobs(item.mobs, true)
                     NS.Print(string.format("Set watch list to %d mob(s) from %s.", added, item.title))
                 end)
+            else
+                row.addBtn:Hide()
+                row.setBtn:Hide()
             end
         else
+            local isRecent = (item.kind == "RECENT" or item.kind == "RECENT_W" or item.kind == "RECENT_O")
+            local isObjItem = (item.kind == "OBJECT" or item.isObject) and true or false
             row.expandBtn:Hide()
             row.directCB:Show()
-            row.addBtn:SetSize(40, 22)
-            row.addBtn:SetText("+")
-            row.setBtn:SetText("Set")
             local singleMob = item.mobs and item.mobs[1] or item.title
-            local singleID = item.npcID or (NS.DB and NS.DB.GetMobNPCID(singleMob))
+            local singleID = (not isObjItem) and (item.npcID or (NS.DB and NS.DB.GetMobNPCID(singleMob))) or nil
+            local singleObjID = item.objectID
+
+            if isRecent then
+                row.delBtn:Show()
+                row.delBtn:SetScript("OnClick", function()
+                    NS.RemoveRecentSnipe(item.recentIdx)
+                    NS.RefreshCurrentView()
+                end)
+                row.setBtn:SetSize(34, 22)
+                row.setBtn:SetText("Set")
+                row.setBtn:ClearAllPoints()
+                row.setBtn:SetPoint("RIGHT", row.delBtn, "LEFT", -3, 0)
+
+                row.addBtn:SetSize(24, 22)
+                row.addBtn:SetText("+")
+                row.addBtn:ClearAllPoints()
+                row.addBtn:SetPoint("RIGHT", row.setBtn, "LEFT", -3, 0)
+
+                row.pinBtn:Show()
+                row.pinBtn:ClearAllPoints()
+                row.pinBtn:SetPoint("RIGHT", row.addBtn, "LEFT", -3, 0)
+                row.clickArea:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -124, 2)
+                row.title:SetPoint("RIGHT", row, "RIGHT", -124, 0)
+                row.sub:SetPoint("RIGHT", row, "RIGHT", -124, 0)
+            else
+                row.addBtn:SetSize(26, 22)
+                row.addBtn:SetText("+")
+                row.setBtn:SetSize(36, 22)
+                row.setBtn:SetText("Set")
+                row.setBtn:ClearAllPoints()
+                row.setBtn:SetPoint("RIGHT", row, "RIGHT", -5, 0)
+                row.addBtn:ClearAllPoints()
+                row.addBtn:SetPoint("RIGHT", row.setBtn, "LEFT", -3, 0)
+                row.pinBtn:Show()
+                row.pinBtn:ClearAllPoints()
+                row.pinBtn:SetPoint("RIGHT", row.addBtn, "LEFT", -3, 0)
+                row.clickArea:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -104, 2)
+                row.title:SetPoint("RIGHT", row, "RIGHT", -104, 0)
+                row.sub:SetPoint("RIGHT", row, "RIGHT", -104, 0)
+            end
+
+            row.pinBtn:SetScript("OnClick", function()
+                if not NS.Map then return end
+                if item.spotUiMapID and item.spotX and item.spotY then
+                    NS.Map.SetWaypoint(item.spotUiMapID, item.spotX, item.spotY, singleMob)
+                else
+                    NS.Map.PinNearestForMob(singleMob, singleID, singleObjID)
+                end
+            end)
+
             if singleID then
                 activeResultModelRows[#activeResultModelRows + 1] = {
                     model = row.model,
@@ -940,29 +1668,29 @@ local function RenderResults()
             end
             row.directCB:SetChecked(NS.IsWatchedMob(singleMob))
             row.directCB:SetScript("OnClick", function()
-                NS.ToggleMob(singleMob)
+                NS.ToggleMob(singleMob, isObjItem)
             end)
             activeCheckboxes[#activeCheckboxes + 1] = { cb = row.directCB, mobName = singleMob }
             row.clickArea:SetScript("OnClick", function()
-                NS.ToggleMob(singleMob)
+                NS.ToggleMob(singleMob, isObjItem)
             end)
             row.clickArea:SetScript("OnEnter", function()
                 row:SetBackdropColor(BG_ROW_HL[1], BG_ROW_HL[2], BG_ROW_HL[3], BG_ROW_HL[4])
-                ShowMobPreview(singleMob, item.npcID)
+                ShowMobPreview(singleMob, singleID, singleObjID, isObjItem)
             end)
             row.clickArea:SetScript("OnLeave", function()
                 row:SetBackdropColor(BG_ROW[1], BG_ROW[2], BG_ROW[3], BG_ROW[4])
                 HideMobPreview()
             end)
             row.addBtn:SetScript("OnClick", function()
-                local added = NS.AddMobs(item.mobs, false)
+                local added = NS.AddMobs(item.mobs, false, isObjItem)
                 if added > 0 then
-                    NS.Print(string.format("Added %d mob(s) from %s.", added, item.title))
+                    NS.Print(string.format("Added %d target(s) from %s.", added, item.title))
                 end
             end)
             row.setBtn:SetScript("OnClick", function()
-                local added = NS.AddMobs(item.mobs, true)
-                NS.Print(string.format("Set watch list to %d mob(s) from %s.", added, item.title))
+                local added = NS.AddMobs(item.mobs, true, isObjItem)
+                NS.Print(string.format("Set watch list to %d target(s) from %s.", added, item.title))
             end)
         end
 
@@ -979,7 +1707,8 @@ local function RenderResults()
                 sub.model._loadedNPCID = nil
                 sub.icon:Show()
                 sub.icon:SetTexture(NS.DB.GetMobIcon(mobName))
-                local subID = NS.DB and NS.DB.GetMobNPCID(mobName)
+                local subIsObj = NS.IsObjectTarget and NS.IsObjectTarget(mobName)
+                local subID = (not subIsObj) and (NS.DB and NS.DB.GetMobNPCID(mobName)) or nil
                 if subID then
                     activeResultModelRows[#activeResultModelRows + 1] = {
                         model = sub.model,
@@ -989,15 +1718,18 @@ local function RenderResults()
                         botY = yOffset + 30,
                     }
                 end
-                sub.label:SetText(mobName .. NS.DB.GetMobRankTag(mobName))
+                sub.label:SetText(mobName .. (subIsObj and " |cff44ffcc[Object]|r" or NS.DB.GetMobRankTag(mobName)))
                 sub.cb:SetChecked(NS.IsWatchedMob(mobName))
                 sub.cb:SetScript("OnClick", function()
-                    NS.ToggleMob(mobName)
+                    NS.ToggleMob(mobName, subIsObj)
+                end)
+                sub.pinBtn:SetScript("OnClick", function()
+                    if NS.Map then NS.Map.PinNearestForMob(mobName, subID) end
                 end)
                 sub:EnableMouse(true)
                 sub:SetScript("OnEnter", function()
                     sub:SetBackdropColor(BG_ROW_HL[1], BG_ROW_HL[2], BG_ROW_HL[3], BG_ROW_HL[4])
-                    ShowMobPreview(mobName, subID)
+                    ShowMobPreview(mobName, subID, nil, subIsObj)
                 end)
                 sub:SetScript("OnLeave", function()
                     sub:SetBackdropColor(BG_SUB[1], BG_SUB[2], BG_SUB[3], BG_SUB[4])
@@ -1026,14 +1758,31 @@ end
 
 local function RunSearch()
     if not searchBox then return end
+    if mainFrame and mainFrame.statusText and NS.DB then
+        mainFrame.statusText:SetText(NS.DB.HasQuestie() and "|cff44ff44Questie DB Active|r" or "|cffffaa00Quest Log + Manual Mode|r")
+    end
     local query = searchBox:GetText() or ""
     if searchPlaceholder then
         if query == "" then searchPlaceholder:Show() else searchPlaceholder:Hide() end
     end
     UpdateFavStarButton()
+    if clearRecentBtn and tipText then
+        if currentMode == "RECENT" then
+            clearRecentBtn:Show()
+            tipText:Hide()
+        else
+            clearRecentBtn:Hide()
+            tipText:Show()
+        end
+    end
     if currentMode == "SAVED" then
         if NS.DB and NS.DB.CancelSearch then NS.DB.CancelSearch() end
         currentResults = BuildSavedResults()
+        RenderResults()
+    elseif currentMode == "RECENT" then
+        if NS.DB and NS.DB.CancelSearch then NS.DB.CancelSearch() end
+        local qLower = string.lower((query or ""):match("^%s*(.-)%s*$"))
+        currentResults = BuildRecentResults(qLower)
         RenderResults()
     elseif NS.DB and NS.DB.SearchAsync then
         NS.DB.SearchAsync(query, currentMode, function(results)
@@ -1046,6 +1795,11 @@ local function RunSearch()
     end
 end
 NS.RefreshCurrentView = RunSearch
+NS.OnRecentSnipesUpdated = function()
+    if mainFrame and mainFrame:IsShown() and currentMode == "RECENT" then
+        RunSearch()
+    end
+end
 
 local function ScheduleAutoSearch()
     if searchDebounceTimer then
@@ -1078,21 +1832,19 @@ function NS.RefreshWatchListUI()
             row = CreateFrame("Frame", nil, watchContent)
             row:SetSize(214, rowHeight)
 
+            row.colorBar = row:CreateTexture(nil, "OVERLAY")
+            row.colorBar:SetSize(3, rowHeight - 6)
+            row.colorBar:SetPoint("LEFT", row, "LEFT", 0, 0)
+
             row.icon = row:CreateTexture(nil, "OVERLAY")
             row.icon:SetSize(20, 20)
-            row.icon:SetPoint("LEFT", row, "LEFT", 2, 0)
+            row.icon:SetPoint("LEFT", row.colorBar, "RIGHT", 4, 0)
             row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
 
             row.model = CreateFrame("PlayerModel", nil, row)
             row.model:SetSize(24, 24)
-            row.model:SetPoint("LEFT", row, "LEFT", 0, 0)
+            row.model:SetPoint("LEFT", row.colorBar, "RIGHT", 2, 0)
             row.model:Hide()
-
-            row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            row.label:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
-            row.label:SetPoint("RIGHT", row, "RIGHT", -60, 0)
-            row.label:SetJustifyH("LEFT")
-            row.label:SetWordWrap(false)
 
             row.del = CreateFlatButton(row, 18, 18, "x")
             row.del:SetPoint("RIGHT", row, "RIGHT", 0, 0)
@@ -1103,16 +1855,39 @@ function NS.RefreshWatchListUI()
             row.up = CreateFlatButton(row, 18, 18, "^")
             row.up:SetPoint("RIGHT", row.down, "LEFT", -2, 0)
 
+            row.pin = CreateFlatButton(row, 18, 18, "P")
+            row.pin:SetPoint("RIGHT", row.up, "LEFT", -2, 0)
+            row.pin:HookScript("OnEnter", function(self)
+                local mn = self._mobName or "mob"
+                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                GameTooltip:AddLine("Pin Nearest Spawn", 0.2, 1, 0.5)
+                GameTooltip:AddLine("Drops a 3D waypoint to the closest " .. mn .. " spawn.", 1, 1, 1)
+                GameTooltip:Show()
+            end)
+            row.pin:HookScript("OnLeave", function() GameTooltip:Hide() end)
+
+            row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.label:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
+            row.label:SetPoint("RIGHT", row.pin, "LEFT", -4, 0)
+            row.label:SetJustifyH("LEFT")
+            row.label:SetWordWrap(false)
+
             watchRows[i] = row
         end
 
         local topY = (i - 1) * rowHeight
         row:SetPoint("TOPLEFT", watchContent, "TOPLEFT", 0, -topY)
+        local mr, mg, mb = 0.2, 0.9, 1.0
+        if NS.GetMobColor then
+            mr, mg, mb = NS.GetMobColor(mobName)
+        end
+        row.colorBar:SetColorTexture(mr, mg, mb, 1)
         row.model:Hide()
         row.model._loadedNPCID = nil
         row.icon:Show()
         row.icon:SetTexture(NS.DB.GetMobIcon(mobName))
-        local wID = NS.DB and NS.DB.GetMobNPCID(mobName)
+        local wIsObj = NS.IsObjectTarget and NS.IsObjectTarget(mobName)
+        local wID = (not wIsObj) and (NS.DB and NS.DB.GetMobNPCID(mobName)) or nil
         if wID then
             activeWatchModelRows[#activeWatchModelRows + 1] = {
                 model = row.model,
@@ -1125,9 +1900,20 @@ function NS.RefreshWatchListUI()
         row.label:SetText(mobName)
         row:EnableMouse(true)
         row:SetScript("OnEnter", function()
-            ShowMobPreview(mobName, wID)
+            ShowMobPreview(mobName, wID, nil, wIsObj)
+        end)
+        row:SetScript("OnMouseUp", function()
+            if sideState.locked and sideState.mobName == mobName then
+                ShowWatchListMap()
+            else
+                ShowMobPreview(mobName, wID, nil, wIsObj, true)
+            end
         end)
         row:SetScript("OnLeave", HideMobPreview)
+        row.pin._mobName = mobName
+        row.pin:SetScript("OnClick", function()
+            if NS.Map then NS.Map.PinNearestForMob(mobName, wID) end
+        end)
         row.up:SetAlpha(i > 1 and 1 or 0.35)
         row.down:SetAlpha(i < #list and 1 or 0.35)
         row.up:SetScript("OnClick", function()
@@ -1149,6 +1935,10 @@ function NS.RefreshWatchListUI()
 
     watchContent:SetHeight(math.max(1, #list * rowHeight))
     UpdateScrollModels(watchScroll, activeWatchModelRows)
+    -- If Watch List just resolved npcIDs (e.g. right after /reload), sync the floating minibar portrait too
+    if NS.targetBtn and NS.targetBtn.icon and NS.targetBtn.icon:IsShown() and NS.targetBtn.model and not NS.targetBtn.model._msLoaded and #list > 0 then
+        NS.UpdateButtonVisuals()
+    end
 end
 
 UpdateTabVisuals = function()
@@ -1157,13 +1947,21 @@ UpdateTabVisuals = function()
     end
 end
 
-local function CreateOptionCheckbox(parent, label, dbKey, onChange)
+local function CreateOptionCheckbox(parent, label, dbKey, onChange, tipTitle, tipDesc)
     local cb = CreateFlatCheckbox(parent, 16)
     cb:SetChecked(MobSniperDB[dbKey])
 
     local text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     text:SetPoint("LEFT", cb, "RIGHT", 6, 0)
     text:SetText(label)
+    cb.label = text
+
+    -- Extend hover & click area over the label text so hovering or clicking the words works naturally
+    local labelW = (text.GetStringWidth and text:GetStringWidth()) or 84
+    if labelW < 60 then labelW = 84 end
+    if cb.SetHitRectInsets then
+        cb:SetHitRectInsets(0, -(labelW + 10), -3, -3)
+    end
 
     cb:SetScript("OnClick", function(self)
         local nextVal = not self:GetChecked()
@@ -1172,7 +1970,38 @@ local function CreateOptionCheckbox(parent, label, dbKey, onChange)
         if onChange then onChange(nextVal) end
     end)
 
+    if tipTitle or tipDesc then
+        cb:HookScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(tipTitle or label, 0.15, 0.95, 0.45)
+            if tipDesc then
+                GameTooltip:AddLine(tipDesc, 1, 1, 1, true)
+            end
+            GameTooltip:AddLine("Status: " .. (self:GetChecked() and "|cff22ff77ON|r" or "|cff999999OFF|r"), 0.75, 0.75, 0.75)
+            GameTooltip:Show()
+        end)
+        cb:HookScript("OnLeave", function()
+            GameTooltip:Hide()
+        end)
+    end
+
+    optionCheckboxes[dbKey] = cb
     return cb
+end
+
+function NS.RefreshOptionCheckboxes()
+    for dbKey, cb in pairs(optionCheckboxes) do
+        cb:SetChecked(MobSniperDB[dbKey])
+    end
+    if mapToggleBtn then
+        mapToggleBtn:SetSelected(MobSniperDB.showSidePanel)
+    end
+    if objGlowBtn then
+        objGlowBtn:SetSelected(MobSniperDB.objectGlow)
+    end
+    if objPinBtn then
+        objPinBtn:SetSelected(MobSniperDB.autoPinObjects)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -1211,10 +2040,69 @@ local function CreateMainFrame()
     local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     statusText:SetPoint("LEFT", title, "RIGHT", 10, 0)
     statusText:SetText(NS.DB.HasQuestie() and "|cff44ff44Questie DB Active|r" or "|cffffaa00Quest Log + Manual Mode|r")
+    f.statusText = statusText
 
     local closeBtn = CreateFlatButton(f, 22, 22, "x")
     closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -10, -8)
     closeBtn:SetScript("OnClick", function() f:Hide() end)
+
+    mapToggleBtn = CreateFlatButton(f, 76, 22, "Spawn Map")
+    mapToggleBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
+    mapToggleBtn:SetSelected(MobSniperDB.showSidePanel)
+    mapToggleBtn:SetScript("OnClick", function(self)
+        MobSniperDB.showSidePanel = not MobSniperDB.showSidePanel
+        self:SetSelected(MobSniperDB.showSidePanel)
+        if optionCheckboxes.showSidePanel then
+            optionCheckboxes.showSidePanel:SetChecked(MobSniperDB.showSidePanel)
+        end
+        if MobSniperDB.showSidePanel then
+            ShowWatchListMap()
+        elseif previewCard then
+            previewCard:Hide()
+        end
+    end)
+    mapToggleBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine("3D Model & Spawn Map Side Panel", 0.15, 0.95, 0.45)
+        GameTooltip:AddLine("Shows or hides the docked side panel with the interactive 3D mob viewer and zoomable spawn map.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    mapToggleBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+
+    objGlowBtn = CreateFlatButton(f, 68, 22, "Obj Glow")
+    objGlowBtn:SetPoint("RIGHT", mapToggleBtn, "LEFT", -4, 0)
+    objGlowBtn:SetSelected(MobSniperDB.objectGlow)
+    objGlowBtn:SetScript("OnClick", function(self)
+        MobSniperDB.objectGlow = not MobSniperDB.objectGlow
+        self:SetSelected(MobSniperDB.objectGlow)
+        if NS.ApplyObjectGlowCVars then
+            NS.ApplyObjectGlowCVars(MobSniperDB.objectGlow, false)
+        end
+    end)
+    objGlowBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine("Ground Object Glow & Soft-Target Icon", 0.25, 1, 0.8)
+        GameTooltip:AddLine("Enables Blizzard's native glowing outline (Outline Mode) + floating interact icon over nearby caches, chests, herbs, and quest objects.", 1, 1, 1, true)
+        GameTooltip:AddLine("Click again to restore your previous CVar settings.", 0.75, 0.75, 0.75)
+        GameTooltip:Show()
+    end)
+    objGlowBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+
+    objPinBtn = CreateFlatButton(f, 64, 22, "Auto-Pin")
+    objPinBtn:SetPoint("RIGHT", objGlowBtn, "LEFT", -4, 0)
+    objPinBtn:SetSelected(MobSniperDB.autoPinObjects)
+    objPinBtn:SetScript("OnClick", function(self)
+        MobSniperDB.autoPinObjects = not MobSniperDB.autoPinObjects
+        self:SetSelected(MobSniperDB.autoPinObjects)
+        NS.Print("Ground Object Auto-Pin " .. (MobSniperDB.autoPinObjects and "|cff22ff77ON|r (drops a 3D waypoint pin when hovered/located)." or "|cffaaaaaaOFF|r."))
+    end)
+    objPinBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine("Ground Object Radar + Auto 3D Pin", 0.25, 1, 0.8)
+        GameTooltip:AddLine("When your mouse sweeps over a watched cache, chest, herb, or quest object, rings the bell, flashes the banner, and drops a 3D SuperTrack waypoint pin right on it.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    objPinBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
     -- Flat Search Bar
     local searchWrap = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -1230,7 +2118,7 @@ local function CreateMainFrame()
 
     searchPlaceholder = searchBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     searchPlaceholder:SetPoint("LEFT", searchBox, "LEFT", 2, 0)
-    searchPlaceholder:SetText("Type quest name, drop item, or mob/player name (auto-searches)...")
+    searchPlaceholder:SetText("Type quest, drop item, mob, or ground object/cache/herb (auto-searches)...")
 
     searchBox:SetScript("OnEditFocusGained", function()
         local r, g, b = GetAccentColor()
@@ -1261,7 +2149,7 @@ local function CreateMainFrame()
     favSearchBtn = CreateFlatButton(f, 28, 26, "|cffaaaaaa*|r")
     favSearchBtn:SetPoint("LEFT", searchWrap, "RIGHT", 6, 0)
     favSearchBtn:SetScript("OnClick", function()
-        local searchMode = (currentMode == "SAVED") and "ALL" or currentMode
+        local searchMode = (currentMode == "SAVED" or currentMode == "RECENT") and "ALL" or currentMode
         NS.ToggleFavoriteSearch(searchBox:GetText() or "", searchMode)
         UpdateFavStarButton()
         if currentMode == "SAVED" then RunSearch() end
@@ -1287,12 +2175,14 @@ local function CreateMainFrame()
 
     -- Mode filter tabs
     local modes = {
-        { key = "ALL",    label = "All",       w = 50 },
-        { key = "ACTIVE", label = "My Quests", w = 82 },
-        { key = "QUEST",  label = "Quest",     w = 62 },
-        { key = "ITEM",   label = "Drop Item", w = 78 },
-        { key = "MOB",    label = "Mob Name",  w = 78 },
-        { key = "SAVED",  label = "|cffffd100Saved *|r", w = 74 },
+        { key = "ALL",    label = "All",       w = 38 },
+        { key = "ACTIVE", label = "My Quests", w = 72 },
+        { key = "QUEST",  label = "Quest",     w = 50 },
+        { key = "ITEM",   label = "Drop",      w = 46 },
+        { key = "MOB",    label = "Mob",       w = 44 },
+        { key = "OBJECT", label = "|cff44ffccObject|r", w = 54 },
+        { key = "RECENT", label = "|cff22ff77Recent|r", w = 54 },
+        { key = "SAVED",  label = "|cffffd100Saved *|r", w = 62 },
     }
     local prevTab
     for _, m in ipairs(modes) do
@@ -1312,9 +2202,17 @@ local function CreateMainFrame()
     end
     UpdateTabVisuals()
 
-    local tipText = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    tipText:SetPoint("LEFT", prevTab, "RIGHT", 12, 0)
-    tipText:SetText("Click '>' on a quest/drop to pick mobs")
+    tipText = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    tipText:SetPoint("LEFT", prevTab, "RIGHT", 10, 0)
+    tipText:SetText("Hover mob for 3D + Spawn Map")
+
+    clearRecentBtn = CreateFlatButton(f, 92, 22, "Clear History")
+    clearRecentBtn:SetPoint("LEFT", prevTab, "RIGHT", 10, 0)
+    clearRecentBtn:SetScript("OnClick", function()
+        NS.ClearRecentSnipes()
+        RunSearch()
+    end)
+    clearRecentBtn:Hide()
 
     -- Left results panel
     local resultsPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -1368,51 +2266,93 @@ local function CreateMainFrame()
     watchContent:SetSize(214, 1)
     watchScroll:SetScrollChild(watchContent)
 
-    -- Bottom options row 1
-    local cbScan = CreateOptionCheckbox(f, "Auto-Scan (0.5s)", "autoScan", function()
+    -- Bottom options row 1 (Detection, Alerts & Map — evenly aligned 6-column grid with full hover tooltips)
+    local COL_W = 126
+    local cbScan = CreateOptionCheckbox(f, "Auto-Scan", "autoScan", function()
         NS.RestartScanner()
         NS.UpdateButtonVisuals()
-    end)
+    end, "Auto-Scan Nearby Mobs", "Checks nearby nameplates, mouseover, and group targets every 0.5s to detect mobs on your Watch List.")
     cbScan:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 42)
 
-    local cbSound = CreateOptionCheckbox(f, "Single Bell", "soundAlert")
-    cbSound:SetPoint("LEFT", cbScan, "RIGHT", 165, 0)
+    local cbBanner = CreateOptionCheckbox(f, "Alert Popup", "showBanner", function(checked)
+        if not checked and NS.HideAlertBanner then NS.HideAlertBanner() end
+    end, "On-Screen FOUND Alert Popup", "Shows the green 'FOUND: <Mob>' visual banner near the top-center of your screen when a watched target is spotted. Uncheck to turn this visual off.")
+    cbBanner:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 1, 42)
 
-    local cbSkull = CreateOptionCheckbox(f, "Auto Skull Mark", "autoSkull", function()
+    local cbSound = CreateOptionCheckbox(f, "Alert Sound", "soundAlert", nil,
+        "Spotted Sound Chime", "Plays a chime sound once per mob when a watched target or ground object is detected nearby.")
+    cbSound:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 2, 42)
+
+    local cbSkull = CreateOptionCheckbox(f, "Skull Mark", "autoSkull", function()
         NS.UpdateSecureButton()
-    end)
-    cbSkull:SetPoint("LEFT", cbSound, "RIGHT", 135, 0)
+    end, "Auto-Mark Target with Skull", "Automatically puts a Skull raid icon on the mob when you click the Snipe bar or press your Snipe keybind.")
+    cbSkull:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 3, 42)
 
     local cbDead = CreateOptionCheckbox(f, "Skip Dead", "skipDead", function()
         NS.UpdateSecureButton()
-    end)
-    cbDead:SetPoint("LEFT", cbSkull, "RIGHT", 155, 0)
+    end, "Skip Dead Mobs", "Ignores dead corpses when targeting via the Snipe bar or keybind so it only targets living mobs.")
+    cbDead:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 4, 42)
 
-    -- Bottom options row 2
-    local cbBell = CreateOptionCheckbox(f, "Party Bell (Sync)", "partyBell")
+    local cbMapPins = CreateOptionCheckbox(f, "Map Pins", "showMapPins", function()
+        if NS.Map and NS.Map.RefreshPins then NS.Map.RefreshPins() end
+        if OpenMapAPI and OpenMapAPI.RefreshMenuToggles then pcall(OpenMapAPI.RefreshMenuToggles) end
+    end, "World Map & Minimap Pins", "Draws color-coded spawn dots and patrol paths for your Watch List on the World Map and Minimap.")
+    cbMapPins:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 5, 42)
+
+    -- Bottom options row 2 (Party Sharing & Floating UI)
+    local cbBell = CreateOptionCheckbox(f, "Party Sync", "partyBell", nil,
+        "Sync Alerts to Party (Addon)", "Silently alerts party/raid members who also have MobSniper installed when you spot a watched mob (triggers their sound & popup).")
     cbBell:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 16)
 
-    local cbPing = CreateOptionCheckbox(f, "Party Ping", "partyPing", function()
+    local cbPing = CreateOptionCheckbox(f, "3D Ping", "partyPing", function()
         NS.UpdateSecureButton()
-    end)
-    cbPing:SetPoint("LEFT", cbBell, "RIGHT", 165, 0)
+    end, "3D World Ping on Target", "Drops Blizzard's native 3D World Ping onto the mob when you click the Snipe bar or press your Snipe keybind so your group sees its location.")
+    cbPing:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 1, 16)
 
-    local cbParty = CreateOptionCheckbox(f, "Party Chat", "partyAnnounce")
-    cbParty:SetPoint("LEFT", cbPing, "RIGHT", 135, 0)
+    local cbParty = CreateOptionCheckbox(f, "Party Chat", "partyAnnounce", nil,
+        "Announce in /party Chat", "Posts a chat message to your party/raid with the mob's name and current zone when you spot a watched mob.")
+    cbParty:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 2, 16)
 
-    local cbBtn = CreateOptionCheckbox(f, "Show Button", "showButton", function(checked)
+    local cbBtn = CreateOptionCheckbox(f, "Snipe Bar", "showButton", function(checked)
         if NS.targetBtn then
             if checked then NS.targetBtn:Show() else NS.targetBtn:Hide() end
         end
-    end)
-    cbBtn:SetPoint("LEFT", cbParty, "RIGHT", 155, 0)
+    end, "Floating Snipe Bar", "Shows or hides the movable floating SNIPE target bar on your screen.")
+    cbBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 3, 16)
 
-    f:SetScript("OnShow", function()
+    local cbSide = CreateOptionCheckbox(f, "3D/Map Side", "showSidePanel", function(checked)
+        if mapToggleBtn then mapToggleBtn:SetSelected(checked) end
+        if checked then
+            ShowWatchListMap()
+        elseif previewCard then
+            previewCard:Hide()
+        end
+    end, "3D Model & Spawn Map Side Panel", "Shows or hides the docked side panel with the interactive 3D creature preview and zoomable zone spawn map.")
+    cbSide:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 4, 16)
+
+    f:SetScript("OnShow", function(self)
+        if self.statusText and NS.DB then
+            self.statusText:SetText(NS.DB.HasQuestie() and "|cff44ff44Questie DB Active|r" or "|cffffaa00Quest Log + Manual Mode|r")
+        end
         NS.RefreshWatchListUI()
         RunSearch()
+        if MobSniperDB.showSidePanel then
+            ShowWatchListMap()
+        elseif previewCard then
+            previewCard:Hide()
+        end
     end)
+    mapToggleBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine("3D Model & Spawn Map Side Panel", 0.15, 0.95, 0.45)
+        GameTooltip:AddLine("Shows or hides the docked side panel with the interactive 3D mob viewer and zoomable spawn map.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    mapToggleBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
-    f:SetScript("OnHide", HideMobPreview)
+    f:SetScript("OnHide", function()
+        if previewCard then previewCard:Hide() end
+    end)
     f:Hide()
     mainFrame = f
 end
@@ -1580,7 +2520,7 @@ local function HookQuestieTrackerMenu()
             end }
             if qID and NS.DB then
                 menu[#menu + 1] = { text = "|cff00ff88Add Quest Mobs to Pool|r", func = function()
-                    local mobs = NS.DB.GetMobsForQuestID(qID)
+                    local mobs = NS.DB.GetMobsForQuestID(qID, true)
                     if mobs and #mobs > 0 then
                         local added = NS.AddMobs(mobs, false)
                         NS.Print("Added " .. added .. " mob(s) to target pool from |cffffd100" .. (qName or "Quest") .. "|r.")
@@ -1589,7 +2529,7 @@ local function HookQuestieTrackerMenu()
                     end
                 end }
                 menu[#menu + 1] = { text = "|cff00ff88Set as Target Pool|r", func = function()
-                    local mobs = NS.DB.GetMobsForQuestID(qID)
+                    local mobs = NS.DB.GetMobsForQuestID(qID, true)
                     if mobs and #mobs > 0 then
                         local added = NS.AddMobs(mobs, true)
                         NS.Print("Set target pool to " .. added .. " mob(s) for |cffffd100" .. (qName or "Quest") .. "|r.")
@@ -1627,7 +2567,7 @@ local function HookEllesmereQuestMenu()
                     text = "|cff00ff88Add Quest Mobs to Pool|r",
                     noLoc = true,
                     onClick = function()
-                        local mobs = NS.DB.GetMobsForQuestID(qID)
+                        local mobs = NS.DB.GetMobsForQuestID(qID, true)
                         if mobs and #mobs > 0 then
                             local added = NS.AddMobs(mobs, false)
                             NS.Print("Added " .. added .. " mob(s) to target pool from |cffffd100" .. qTitle .. "|r.")
@@ -1640,7 +2580,7 @@ local function HookEllesmereQuestMenu()
                     text = "|cff00ff88Set as Target Pool|r",
                     noLoc = true,
                     onClick = function()
-                        local mobs = NS.DB.GetMobsForQuestID(qID)
+                        local mobs = NS.DB.GetMobsForQuestID(qID, true)
                         if mobs and #mobs > 0 then
                             local added = NS.AddMobs(mobs, true)
                             NS.Print("Set target pool to " .. added .. " mob(s) for |cffffd100" .. qTitle .. "|r.")
@@ -1736,7 +2676,7 @@ local function RegisterContextMenus()
                 end)
                 if qID and NS.DB then
                     rootDescription:CreateButton("Add Quest Mobs to Pool", function()
-                        local mobs = NS.DB.GetMobsForQuestID(qID)
+                        local mobs = NS.DB.GetMobsForQuestID(qID, true)
                         if mobs and #mobs > 0 then
                             local added = NS.AddMobs(mobs, false)
                             NS.Print("Added " .. added .. " mob(s) to target pool from |cffffd100" .. (qTitle or "Quest") .. "|r.")
@@ -1745,7 +2685,7 @@ local function RegisterContextMenus()
                         end
                     end)
                     rootDescription:CreateButton("Set as Target Pool", function()
-                        local mobs = NS.DB.GetMobsForQuestID(qID)
+                        local mobs = NS.DB.GetMobsForQuestID(qID, true)
                         if mobs and #mobs > 0 then
                             local added = NS.AddMobs(mobs, true)
                             NS.Print("Set target pool to " .. added .. " mob(s) for |cffffd100" .. (qTitle or "Quest") .. "|r.")

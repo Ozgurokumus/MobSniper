@@ -1,13 +1,15 @@
 ## Interface: 16001, 16000, 11508
 ## AllowLoadGameType: standard, camelot
 ## Title: MobSniper
-## Notes: Periodically scans, marks, and alerts on watched mobs; search by quest name, drop item, or mob name.
+## Notes: Mob & ground object scanner, interactive 3D viewer, zoomable spawn maps, OpenMap integration, and one-click/keybind targeter.
 ## Author: MobSniper
-## Version: 1.0.2
+## Version: 1.1.0
 ## X-Curse-Project-ID: 1869777
 ## SavedVariables: MobSniperDB
-## OptionalDeps: Questie, EllesmereUI, EllesmereUIQuestTracker
+## OptionalDeps: Questie, QuestieDB, OpenMap, EllesmereUI, EllesmereUIQuestTracker
 
 Database.lua
 Core.lua
+MinimapTiles.lua
+Map.lua
 UI.lua

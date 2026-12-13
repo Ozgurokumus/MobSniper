@@ -4,12 +4,16 @@ BINDING_HEADER_MOBSNIPER = "MobSniper"
 _G["BINDING_NAME_CLICK MobSniperTargetBtn:LeftButton"] = "Target Watched Mob"
 
 local DEFAULTS = {
-    dbVersion = 2,
-    watchList = {},       -- ordered array of mob names
+    dbVersion = 4,
+    watchList = {},       -- ordered array of mob / ground object names
+    watchedObjects = {},  -- [lowerName] = true for ground objects (excluded from /tar macro)
+    npcIDs = {},          -- [lowerName] = npcID persistent cache so 3D portraits load instantly after /reload
     favoriteSearches = {}, -- array of { query = string, mode = string }
     savedLists = {},      -- array of { name = string, mobs = { ... } }
-    autoScan = true,      -- periodically scan nameplates & group targets
+    recentSnipes = {},    -- array of { name, npcID, time, kind, zone, uiMapID, x, y, source, count }
+    autoScan = true,      -- periodically scan nameplates, tooltips & group targets
     scanInterval = 0.5,   -- seconds
+    showBanner = true,    -- show green on-screen FOUND alert banner when a watched target is spotted
     soundAlert = true,
     autoSkull = true,
     partyAnnounce = false,
@@ -17,9 +21,68 @@ local DEFAULTS = {
     partyBell = true,
     skipDead = true,
     showButton = true,
+    showMapPins = true,   -- show Watch List spawn pins & patrol paths on World Map & Minimap
+    showSidePanel = true, -- show interactive 3D + Live Zone Map side panel next to MobSniper
+    objectRadar = true,   -- detect watched ground objects/caches/herbs via world tooltip & soft-target
+    autoPinObjects = true, -- auto-drop native 3D SuperTrack waypoint when a watched ground object is located
+    objectGlow = true,    -- enable Blizzard Soft-Target Interact Icon + Outline Mode glow for ground objects
+    savedCVars = nil,     -- stores user's previous CVar values for clean restore when objectGlow is toggled off
     buttonPos = { point = "CENTER", relPoint = "CENTER", x = 0, y = -160 },
     framePos = { point = "CENTER", relPoint = "CENTER", x = 0, y = 40 },
 }
+
+local OBJECT_GLOW_CVARS = {
+    SoftTargetInteract = "3",
+    SoftTargetIconGameObject = "1",
+    SoftTargetIconInteract = "1",
+    Outline = "2",
+    graphicsOutlineMode = "2",
+}
+
+local MAX_RECENT_SNIPES = 40
+
+-- High-contrast per-mob color palette for Watch List dots, World Map pins, Minimap pins & Patrol routes
+local MOB_PALETTE = {
+    { 0.18, 0.90, 1.00 }, -- Cyan
+    { 1.00, 0.72, 0.16 }, -- Amber
+    { 1.00, 0.34, 0.78 }, -- Magenta
+    { 0.30, 0.98, 0.45 }, -- Emerald
+    { 1.00, 0.42, 0.32 }, -- Coral
+    { 0.66, 0.48, 1.00 }, -- Violet
+    { 1.00, 0.92, 0.25 }, -- Gold
+    { 0.26, 0.76, 1.00 }, -- Sky
+    { 0.55, 1.00, 0.72 }, -- Mint
+    { 1.00, 0.60, 0.48 }, -- Peach
+}
+NS.MOB_PALETTE = MOB_PALETTE
+
+function NS.GetMobColor(mobName)
+    if type(mobName) ~= "string" or mobName == "" then
+        return MOB_PALETTE[1][1], MOB_PALETTE[1][2], MOB_PALETTE[1][3]
+    end
+    local lower = string.lower(mobName)
+    -- Use Watch List position first so watched mobs always get distinct, non-colliding colors
+    if MobSniperDB and type(MobSniperDB.watchList) == "table" then
+        for i, name in ipairs(MobSniperDB.watchList) do
+            if string.lower(name) == lower then
+                local c = MOB_PALETTE[((i - 1) % #MOB_PALETTE) + 1]
+                return c[1], c[2], c[3]
+            end
+        end
+    end
+    -- Stable hash fallback for non-watched mobs
+    local h = 0
+    for i = 1, #lower do
+        h = (h * 31 + string.byte(lower, i)) % 997
+    end
+    local c = MOB_PALETTE[(h % #MOB_PALETTE) + 1]
+    return c[1], c[2], c[3]
+end
+
+function NS.GetMobColorHex(mobName)
+    local r, g, b = NS.GetMobColor(mobName)
+    return string.format("|cff%02x%02x%02x", math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5))
+end
 
 local ADDON_PREFIX = "MobSniper"
 local SOUND_BELL_ID = (SOUNDKIT and SOUNDKIT.TELL_MESSAGE) or 3081 -- Soft smooth whisper chime
@@ -30,6 +93,7 @@ local MAX_MACRO_LEN = 255
 local watchLookup = {}
 local alertedGUIDs = {}
 local announcedGUIDs = {}
+local alertedObjectSpots = {}
 local pendingMacroUpdate = false
 local pendingClickRegUpdate = false
 local scanTicker = nil
@@ -81,6 +145,88 @@ local function InitDB()
         MobSniperDB.partyBell = true
         MobSniperDB.dbVersion = 2
     end
+    if (MobSniperDB.dbVersion or 2) < 3 then
+        if MobSniperDB.showMapPins == nil then MobSniperDB.showMapPins = true end
+        if MobSniperDB.showSidePanel == nil then MobSniperDB.showSidePanel = true end
+        if type(MobSniperDB.recentSnipes) ~= "table" then MobSniperDB.recentSnipes = {} end
+        MobSniperDB.dbVersion = 3
+    end
+    if (MobSniperDB.dbVersion or 3) < 4 then
+        if type(MobSniperDB.watchedObjects) ~= "table" then MobSniperDB.watchedObjects = {} end
+        if MobSniperDB.objectRadar == nil then MobSniperDB.objectRadar = true end
+        if MobSniperDB.autoPinObjects == nil then MobSniperDB.autoPinObjects = true end
+        if MobSniperDB.objectGlow == nil then MobSniperDB.objectGlow = true end
+        MobSniperDB.dbVersion = 4
+    end
+    if type(MobSniperDB.npcIDs) ~= "table" then
+        MobSniperDB.npcIDs = {}
+    end
+    if MobSniperDB.showBanner == nil then
+        MobSniperDB.showBanner = true
+    end
+end
+
+local function SafeGetCVar(name)
+    if C_CVar and C_CVar.GetCVar then
+        local ok, v = pcall(C_CVar.GetCVar, name)
+        if ok then return v end
+    elseif GetCVar then
+        local ok, v = pcall(GetCVar, name)
+        if ok then return v end
+    end
+    return nil
+end
+
+local function SafeSetCVar(name, val)
+    if C_CVar and C_CVar.SetCVar then
+        pcall(C_CVar.SetCVar, name, tostring(val))
+    elseif SetCVar then
+        pcall(SetCVar, name, tostring(val))
+    end
+end
+
+function NS.ApplyObjectGlowCVars(enable, silent)
+    if not MobSniperDB then return end
+    if enable then
+        if type(MobSniperDB.savedCVars) ~= "table" then
+            local saved = {}
+            for k in pairs(OBJECT_GLOW_CVARS) do
+                local prev = SafeGetCVar(k)
+                if prev ~= nil then
+                    saved[k] = prev
+                end
+            end
+            MobSniperDB.savedCVars = saved
+        end
+        for k, v in pairs(OBJECT_GLOW_CVARS) do
+            SafeSetCVar(k, v)
+        end
+        if not silent then
+            Print("Object Glow |cff22ff77ON|r (Soft-Target interact icon + Outline Mode enabled for caches & ground objects).")
+        end
+    else
+        if type(MobSniperDB.savedCVars) == "table" then
+            for k, prev in pairs(MobSniperDB.savedCVars) do
+                SafeSetCVar(k, prev)
+            end
+            MobSniperDB.savedCVars = nil
+        end
+        if not silent then
+            Print("Object Glow |cffaaaaaaOFF|r (restored your previous Outline & Soft-Target settings).")
+        end
+    end
+end
+
+function NS.IsObjectTarget(name)
+    if type(name) ~= "string" or name == "" then return false end
+    local lower = string.lower(name)
+    if MobSniperDB and type(MobSniperDB.watchedObjects) == "table" and MobSniperDB.watchedObjects[lower] then
+        return true
+    end
+    if NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name) then
+        return true
+    end
+    return false
 end
 
 local function RebuildLookup()
@@ -148,17 +294,22 @@ function NS.BuildMacroText()
         end
     end
 
-    -- Prioritize whatever was spotted first (if still in Watch List), then follow Watch List order
+    -- Prioritize whatever was spotted first (if still in Watch List and targetable), then follow Watch List order
+    -- Skip ground objects (WoW engine cannot /tar GameObjects) so they never waste macro budget
     local ordered = {}
     local spotted = NS.currentNearbyMob or (NS.lastSpottedMob and NS.lastSpottedMob.name)
-    local spottedLower = (spotted and NS.IsWatchedMob(spotted)) and string.lower(spotted) or nil
+    local spottedLower = (spotted and NS.IsWatchedMob(spotted) and not NS.IsObjectTarget(spotted)) and string.lower(spotted) or nil
     if spottedLower then
         ordered[#ordered + 1] = watchLookup[spottedLower]
     end
     for _, mobName in ipairs(list) do
-        if not spottedLower or string.lower(mobName) ~= spottedLower then
+        if not NS.IsObjectTarget(mobName) and (not spottedLower or string.lower(mobName) ~= spottedLower) then
             ordered[#ordered + 1] = mobName
         end
+    end
+
+    if #ordered == 0 then
+        return ""
     end
 
     local lines = { "/cleartarget" }
@@ -252,20 +403,139 @@ local function NotifyWatchListChanged()
     NS.UpdateSecureButton()
     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
     if NS.RefreshResultCheckboxes then NS.RefreshResultCheckboxes() end
+    if NS.Map and NS.Map.RefreshPins then NS.Map.RefreshPins() end
+    if NS.RefreshSideMap then NS.RefreshSideMap() end
 end
 
-function NS.AddMob(name, silent)
+--------------------------------------------------------------------------------
+-- Recent Snipes History (Spotted + Recently Watched Mobs)
+--------------------------------------------------------------------------------
+function NS.GetRecentSnipes()
+    if not MobSniperDB or type(MobSniperDB.recentSnipes) ~= "table" then
+        return {}
+    end
+    return MobSniperDB.recentSnipes
+end
+
+function NS.RecordRecentSnipe(mobName, opts)
+    if not MobSniperDB then return end
+    if type(MobSniperDB.recentSnipes) ~= "table" then
+        MobSniperDB.recentSnipes = {}
+    end
+    mobName = SafeString(mobName)
+    if not mobName or mobName == "" then return end
+
+    opts = opts or {}
+    local lower = string.lower(mobName)
+    local nowEpoch = time and time() or math.floor(GetTime and GetTime() or 0)
+    local list = MobSniperDB.recentSnipes
+    local existingIdx, existing = nil, nil
+    for i, entry in ipairs(list) do
+        if type(entry.name) == "string" and string.lower(entry.name) == lower then
+            existingIdx = i
+            existing = entry
+            break
+        end
+    end
+
+    local uiMapID, px, py = opts.uiMapID, opts.x, opts.y
+    local isLiveSpot = (opts.kind == "spotted" or opts.kind == "object")
+    if not uiMapID and isLiveSpot and NS.DB and NS.DB.GetPlayerMapCoords then
+        uiMapID, px, py = NS.DB.GetPlayerMapCoords()
+    end
+    local zoneName = opts.zone
+    if not zoneName and uiMapID and NS.DB and NS.DB.GetZoneName then
+        zoneName = NS.DB.GetZoneName(uiMapID)
+    elseif not zoneName and GetRealZoneText then
+        zoneName = SafeString(GetRealZoneText())
+    end
+
+    local npcID = opts.npcID or (existing and existing.npcID) or (not opts.isObject and NS.DB and NS.DB.GetMobNPCID(mobName))
+    if npcID and not opts.isObject and NS.DB and NS.DB.RememberMobNPCID then
+        NS.DB.RememberMobNPCID(mobName, npcID)
+    end
+
+    local entry
+    if existing then
+        table.remove(list, existingIdx)
+        entry = existing
+        entry.name = mobName
+        entry.npcID = npcID or entry.npcID
+        entry.isObject = opts.isObject or entry.isObject
+        entry.time = nowEpoch
+        if isLiveSpot then
+            entry.kind = opts.kind
+            entry.count = (entry.count or 0) + 1
+            if zoneName and zoneName ~= "" then entry.zone = zoneName end
+            if uiMapID then entry.uiMapID = uiMapID end
+            if px and py then
+                entry.x = math.floor(px * 10 + 0.5) / 10
+                entry.y = math.floor(py * 10 + 0.5) / 10
+            end
+            entry.source = opts.source or nil
+        elseif not entry.kind then
+            entry.kind = opts.kind or "watched"
+            if zoneName and zoneName ~= "" and not entry.zone then entry.zone = zoneName end
+        end
+    else
+        entry = {
+            name = mobName,
+            npcID = npcID,
+            isObject = opts.isObject and true or nil,
+            time = nowEpoch,
+            kind = opts.kind or "watched",
+            zone = zoneName,
+            uiMapID = uiMapID,
+            x = (px and py) and (math.floor(px * 10 + 0.5) / 10) or nil,
+            y = (px and py) and (math.floor(py * 10 + 0.5) / 10) or nil,
+            source = opts.source or nil,
+            count = isLiveSpot and 1 or 0,
+        }
+    end
+
+    table.insert(list, 1, entry)
+    while #list > MAX_RECENT_SNIPES do
+        table.remove(list)
+    end
+
+    if NS.OnRecentSnipesUpdated then
+        NS.OnRecentSnipesUpdated()
+    end
+end
+
+function NS.RemoveRecentSnipe(idx)
+    if MobSniperDB and type(MobSniperDB.recentSnipes) == "table" and MobSniperDB.recentSnipes[idx] then
+        table.remove(MobSniperDB.recentSnipes, idx)
+    end
+end
+
+function NS.ClearRecentSnipes()
+    if MobSniperDB and type(MobSniperDB.recentSnipes) == "table" then
+        wipe(MobSniperDB.recentSnipes)
+        Print("Recent snipes history cleared.")
+    end
+end
+
+function NS.AddMob(name, silent, isObject)
     if type(name) ~= "string" then return false end
     name = name:match("^%s*(.-)%s*$")
     if name == "" then return false end
 
     local lower = string.lower(name)
     if watchLookup[lower] then
+        if isObject and MobSniperDB.watchedObjects then
+            MobSniperDB.watchedObjects[lower] = true
+        end
         return false
+    end
+
+    if isObject or (NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
+        MobSniperDB.watchedObjects[lower] = true
     end
 
     table.insert(MobSniperDB.watchList, name)
     watchLookup[lower] = name
+    NS.RecordRecentSnipe(name, { kind = "watched", isObject = MobSniperDB.watchedObjects[lower] })
     NotifyWatchListChanged()
     if not silent then
         Print("Added: |cffffd100" .. name .. "|r")
@@ -273,21 +543,24 @@ function NS.AddMob(name, silent)
     return true
 end
 
-function NS.ToggleMob(name)
+function NS.ToggleMob(name, isObject)
     if NS.IsWatchedMob(name) then
         NS.RemoveMob(name)
         return false
     else
-        NS.AddMob(name, true)
+        NS.AddMob(name, true, isObject)
         return true
     end
 end
 
-function NS.AddMobs(mobs, replaceExisting)
+function NS.AddMobs(mobs, replaceExisting, isObject)
     if type(mobs) ~= "table" or #mobs == 0 then return 0 end
     if replaceExisting then
         wipe(MobSniperDB.watchList)
         wipe(watchLookup)
+        if type(MobSniperDB.watchedObjects) == "table" then
+            wipe(MobSniperDB.watchedObjects)
+        end
     end
     local added = 0
     for _, name in ipairs(mobs) do
@@ -295,8 +568,12 @@ function NS.AddMobs(mobs, replaceExisting)
             name = name:match("^%s*(.-)%s*$")
             local lower = string.lower(name)
             if name ~= "" and not watchLookup[lower] then
+                if isObject or (NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
+                    MobSniperDB.watchedObjects[lower] = true
+                end
                 table.insert(MobSniperDB.watchList, name)
                 watchLookup[lower] = name
+                NS.RecordRecentSnipe(name, { kind = "watched", isObject = MobSniperDB.watchedObjects[lower] })
                 added = added + 1
             end
         end
@@ -313,6 +590,9 @@ function NS.RemoveMob(name)
             table.remove(MobSniperDB.watchList, i)
             break
         end
+    end
+    if type(MobSniperDB.watchedObjects) == "table" then
+        MobSniperDB.watchedObjects[lower] = nil
     end
     RebuildLookup()
     NotifyWatchListChanged()
@@ -331,8 +611,12 @@ end
 function NS.ClearWatchList()
     wipe(MobSniperDB.watchList)
     wipe(watchLookup)
+    if type(MobSniperDB.watchedObjects) == "table" then
+        wipe(MobSniperDB.watchedObjects)
+    end
     wipe(alertedGUIDs)
     wipe(announcedGUIDs)
+    wipe(alertedObjectSpots)
     NS.currentNearbyMob = nil
     NS.lastSpottedMob = nil
     NotifyWatchListChanged()
@@ -496,13 +780,24 @@ local function CheckUnit(unit)
     -- so Skull marking runs inside the secure click macro (/tm 8) and /ping runs via the player macro.
     if not alertedGUIDs[guid] or (now - alertedGUIDs[guid]) > ALERT_COOLDOWN then
         alertedGUIDs[guid] = now
+        local uiMapID, px, py
+        if NS.DB and NS.DB.GetPlayerMapCoords then
+            uiMapID, px, py = NS.DB.GetPlayerMapCoords()
+        end
+        NS.lastSpottedMob.uiMapID = uiMapID
+        NS.lastSpottedMob.x = px
+        NS.lastSpottedMob.y = py
+        NS.RecordRecentSnipe(name, { kind = "spotted", npcID = npcID, uiMapID = uiMapID, x = px, y = py })
+        if NS.Map and NS.Map.RefreshPins then
+            NS.Map.RefreshPins()
+        end
         if MobSniperDB.soundAlert then
             PlayBell()
         end
         if NS.FlashTargetButton then
             NS.FlashTargetButton(name, npcID, unit)
         end
-        if NS.ShowAlertBanner then
+        if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
             NS.ShowAlertBanner(name, npcID, unit)
         end
         -- Ring a single bell for all party/raid members who also have MobSniper
@@ -524,7 +819,119 @@ local function CheckUnit(unit)
     return name
 end
 
--- Periodically scans all visible nameplates, mouseover, target, focus, and group targets
+--------------------------------------------------------------------------------
+-- Ground Object / Cache / Gather Node Tooltip Radar + Auto 3D Ground Pin
+--------------------------------------------------------------------------------
+local function StripColorCodes(s)
+    if type(s) ~= "string" then return nil end
+    s = s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$")
+    return (s ~= "") and s or nil
+end
+
+local function OnGroundObjectSpotted(objName)
+    if not MobSniperDB or not objName or objName == "" then return end
+    local lower = string.lower(objName)
+    local canonical = watchLookup[lower] or objName
+    local now = GetTime()
+
+    local uiMapID, px, py
+    if NS.DB and NS.DB.GetPlayerMapCoords then
+        uiMapID, px, py = NS.DB.GetPlayerMapCoords()
+    end
+    local pinX, pinY = px, py
+
+    -- Snap pin to nearest known QuestieDB spawn within 3.5 map units if available
+    if uiMapID and px and py and NS.DB and NS.DB.GetObjectSpawnData and NS.DB.FindNearestSpawn then
+        local oData = NS.DB.GetObjectSpawnData(canonical)
+        if oData then
+            local near = NS.DB.FindNearestSpawn(oData, uiMapID, px, py)
+            if near and near.sameZone and near.dist and near.dist <= 3.5 then
+                pinX, pinY = near.x, near.y
+            end
+        end
+    end
+
+    -- Per-spot cooldown (~15s in same ~1-unit cell so hovering the same node doesn't spam)
+    local spotKey = lower .. ":" .. tostring(uiMapID or 0) .. ":" .. tostring(pinX and math.floor(pinX) or 0) .. ":" .. tostring(pinY and math.floor(pinY) or 0)
+    if alertedObjectSpots[spotKey] and (now - alertedObjectSpots[spotKey]) < 15 then
+        return
+    end
+    alertedObjectSpots[spotKey] = now
+
+    NS.lastSpottedMob = { name = canonical, time = now, uiMapID = uiMapID, x = pinX, y = pinY, isObject = true }
+    NS.RecordRecentSnipe(canonical, { kind = "object", isObject = true, uiMapID = uiMapID, x = pinX, y = pinY })
+
+    if MobSniperDB.soundAlert then
+        PlayBell()
+    end
+    if NS.FlashTargetButton then
+        NS.FlashTargetButton(canonical, nil, nil)
+    end
+    if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
+        NS.ShowAlertBanner(canonical, nil, nil, true)
+    end
+
+    -- Drop native 3D SuperTrack ground waypoint pin directly where located!
+    if MobSniperDB.autoPinObjects and uiMapID and pinX and pinY and NS.Map and NS.Map.SetWaypoint then
+        NS.Map.SetWaypoint(uiMapID, pinX, pinY, canonical)
+    end
+
+    if NS.Map and NS.Map.RefreshPins then
+        NS.Map.RefreshPins()
+    end
+end
+
+local function IsUnitLikeTooltip()
+    if GameTooltip and GameTooltip.GetUnit then
+        local ok, uName, uToken = pcall(GameTooltip.GetUnit, GameTooltip)
+        if ok and (uName ~= nil or uToken ~= nil) then
+            return true
+        end
+    end
+    -- Fading unit/corpse tooltips retain "Level XX", "Corpse", etc. on line 2/3 even after mouseover clears
+    for i = 2, 3 do
+        local fs = _G["GameTooltipTextLeft" .. i]
+        local txt = fs and SafeString(fs:GetText())
+        if txt and (txt:find("Level ", 1, true) or txt:find("Corpse", 1, true) or txt:find("Boss", 1, true)) then
+            return true
+        end
+    end
+    return false
+end
+
+function NS.CheckWorldTooltipObject()
+    if not MobSniperDB or not MobSniperDB.objectRadar or #MobSniperDB.watchList == 0 then return end
+    if not GameTooltip or not GameTooltip:IsShown() then return end
+    -- Skip units & fading unit/corpse tooltips (mobs are handled by CheckUnit)
+    if SafeUnitExists("mouseover") or IsUnitLikeTooltip() then return end
+    -- Only inspect world-space tooltips (ignore hovers over addon/UI buttons)
+    local owner = GameTooltip.GetOwner and GameTooltip:GetOwner()
+    if owner and owner ~= UIParent and owner ~= WorldFrame then
+        return
+    end
+
+    local line1 = GameTooltipTextLeft1 and SafeString(GameTooltipTextLeft1:GetText())
+    local clean = StripColorCodes(line1)
+    if not clean or not NS.IsWatchedMob(clean) then return end
+
+    -- Strictly require watched target to be a ground object (never trigger [Object] on mobs/NPCs/players)
+    if not NS.IsObjectTarget(clean) then
+        return
+    end
+
+    OnGroundObjectSpotted(clean)
+end
+
+local tooltipRadarHooked = false
+local function HookGroundTooltipRadar()
+    if tooltipRadarHooked or not GameTooltip or not GameTooltip.HookScript then return end
+    tooltipRadarHooked = true
+    GameTooltip:HookScript("OnShow", function()
+        NS.CheckWorldTooltipObject()
+    end)
+end
+
+-- Periodically scans all visible nameplates, mouseover, target, focus, group targets, and world tooltip objects
 function NS.ScanNearbyUnits()
     if not MobSniperDB or not MobSniperDB.autoScan then return end
     if #MobSniperDB.watchList == 0 then
@@ -535,9 +942,13 @@ function NS.ScanNearbyUnits()
         return
     end
 
+    -- Check world tooltip for hovered ground objects / caches / herbs / ore veins
+    NS.CheckWorldTooltipObject()
+
     local foundName = CheckUnit("target")
         or CheckUnit("mouseover")
         or CheckUnit("focus")
+        or CheckUnit("softinteract")
 
     if C_NamePlate and C_NamePlate.GetNamePlates then
         local plates = C_NamePlate.GetNamePlates()
@@ -599,8 +1010,10 @@ eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 eventFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
 eventFrame:RegisterEvent("QUEST_LOG_UPDATE")
+eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("CVAR_UPDATE")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
+pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_INTERACT_CHANGED")
 
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
     if event == "ADDON_LOADED" and arg1 == addonName then
@@ -623,13 +1036,14 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
                 alertedGUIDs[key] = now
                 local npcID = ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(mobName))
                 NS.lastSpottedMob = { name = mobName, time = now, source = shortSender, npcID = npcID }
+                NS.RecordRecentSnipe(mobName, { kind = "spotted", npcID = npcID, source = shortSender })
                 if MobSniperDB.soundAlert then
                     PlayBell()
                 end
                 if NS.FlashTargetButton then
                     NS.FlashTargetButton(mobName, npcID, nil)
                 end
-                if NS.ShowAlertBanner then
+                if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
                     NS.ShowAlertBanner(mobName .. " (" .. (shortSender or "Party") .. ")", npcID, nil)
                 end
             end
@@ -641,6 +1055,36 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         NS.UpdateButtonClickRegistration()
         NS.UpdateSecureButton()
         NS.RestartScanner()
+        HookGroundTooltipRadar()
+        if MobSniperDB.objectGlow then
+            NS.ApplyObjectGlowCVars(true, true)
+        end
+        if NS.Map and NS.Map.Init then
+            NS.Map.Init()
+        end
+        -- Poll until QuestieDB finishes async startup after /reload (can take 2-8s with heavy addons)
+        -- and also nudge the floating minibar 3D portrait once the 3D viewport is live after PLAYER_LOGIN
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.6, function()
+                if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+            end)
+            local function WarmAfterLogin(attempt)
+                local ready = NS.DB and NS.DB.HasQuestie and NS.DB.HasQuestie()
+                if ready then
+                    if NS.DB.WarmWatchListNPCIDs and MobSniperDB then
+                        NS.DB.WarmWatchListNPCIDs(MobSniperDB.watchList)
+                    end
+                    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+                    if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+                    if NS.Map and NS.Map.RefreshPins then NS.Map.RefreshPins() end
+                    return
+                end
+                if attempt < 15 then
+                    C_Timer.After(1.0, function() WarmAfterLogin(attempt + 1) end)
+                end
+            end
+            C_Timer.After(0.9, function() WarmAfterLogin(1) end)
+        end
         local qStatus = NS.DB.HasQuestie() and "|cff00ff00Questie DB linked|r" or "|cffffaa00Quest Log + Manual mode|r"
         Print("Loaded for WoW: Forever (" .. qStatus .. "). Type |cffffd100/mobsniper|r or |cffffd100/ms|r to open.")
     elseif event == "PLAYER_REGEN_ENABLED" then
@@ -667,6 +1111,21 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if n then
             NS.currentNearbyMob = n
             if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+        end
+    elseif event == "PLAYER_SOFT_INTERACT_CHANGED" then
+        local n = CheckUnit("softinteract")
+        if n then
+            NS.currentNearbyMob = n
+            if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+        else
+            NS.CheckWorldTooltipObject()
+        end
+    elseif event == "ZONE_CHANGED_NEW_AREA" then
+        if NS.Map and NS.Map.RefreshPins then
+            NS.Map.RefreshPins()
+        end
+        if NS.RefreshSideMap then
+            NS.RefreshSideMap()
         end
     elseif event == "QUEST_LOG_UPDATE" then
         if NS.OnQuestLogUpdate then
@@ -697,8 +1156,30 @@ SlashCmdList["MOBSNIPER"] = function(msg)
     elseif cmd == "hide" then
         MobSniperDB.showButton = false
         if NS.targetBtn then NS.targetBtn:Hide() end
+    elseif cmd == "banner" then
+        MobSniperDB.showBanner = not (MobSniperDB.showBanner ~= false)
+        if NS.RefreshOptionCheckboxes then NS.RefreshOptionCheckboxes() end
+        if not MobSniperDB.showBanner and NS.HideAlertBanner then NS.HideAlertBanner() end
+        Print("On-screen FOUND alert popup " .. (MobSniperDB.showBanner and "|cff22ff77ON|r." or "|cffaaaaaaOFF|r."))
     elseif cmd == "reset" then
         if NS.ResetPositions then NS.ResetPositions() end
+    elseif cmd == "pin" then
+        if NS.Map then
+            if rest ~= "" then
+                NS.Map.PinNearestForMob(rest)
+            else
+                NS.Map.PinNearestFromWatchList()
+            end
+        end
+    elseif cmd == "map" then
+        if NS.Map then
+            if rest ~= "" then
+                NS.Map.OpenWorldMapToMob(rest)
+            else
+                local list = NS.GetWatchList()
+                NS.Map.OpenWorldMapToMob(list and list[1] or nil)
+            end
+        end
     elseif cmd == "debug" then
         local m = NS.targetBtn and NS.targetBtn:GetAttribute("macrotext1") or ""
         Print("partyPing=" .. tostring(MobSniperDB.partyPing) .. ", autoSkull=" .. tostring(MobSniperDB.autoSkull) .. ", len=" .. #m .. "/" .. MAX_MACRO_LEN .. ", /tm=" .. tostring(SLASH_TARGET_MARKER1 ~= nil))
