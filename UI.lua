@@ -744,14 +744,18 @@ end
 local function SelectPreviewZone()
     sideState.zoneIdx, sideState.targetFloor = 1, nil
     local pMap = NS.DB and NS.DB.GetPlayerMapCoords and NS.DB.GetPlayerMapCoords()
-    -- Keep floor order while choosing the known target floor or the player's current map.
+    -- Keep floor order while choosing the player's current map, real outdoor spawns, or the known target dungeon floor.
     local selectedScore = -1
     for i, zone in ipairs(sideState.zones) do
         local currentMap = pMap and pMap == zone.uiMapID
-        local score = currentMap and sideState.mode == "WATCH" and 5
-            or zone.target and 4 or currentMap and 3 or zone.spawnTotal > 0 and 2 or zone.dungeon and 1 or 0
+        local isRealOutdoor = (not zone.dungeon) and (zone.spawnTotal or 0) > 0
+        local score = currentMap and 6
+            or isRealOutdoor and 5
+            or zone.target and 4
+            or (zone.spawnTotal or 0) > 0 and 3
+            or zone.dungeon and 1 or 0
         local previousTarget = sideState.zones[sideState.targetFloor]
-        if zone.dungeon and (zone.target or zone.spawnTotal > 0) and (not previousTarget or (zone.target and not previousTarget.target)) then
+        if zone.dungeon and (zone.target or (zone.spawnTotal or 0) > 0) and (not previousTarget or (zone.target and not previousTarget.target)) then
             sideState.targetFloor = i
         end
         if score > selectedScore then sideState.zoneIdx, selectedScore = i, score end

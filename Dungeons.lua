@@ -375,7 +375,16 @@ function Dungeons.GetTargetLocations(name, spawnData, objectID, npcID)
             AddQuestWing(qInfo)
         end
     end
-    if questsByDungeon and lowerName and #lowerName >= 5 and not next(questWingNotes) then
+    local hasOutdoorSpawns = false
+    for _, zone in ipairs(spawnData and spawnData.zones or {}) do
+        local info = GetMapInfo(zone.uiMapID)
+        local d = NS.DB and NS.DB.GetDungeonArea and NS.DB.GetDungeonArea(zone.areaID)
+        if not d and not IsNativeDungeon(info) and zone.hasCoords and zone.uiMapID and zone.uiMapID > 0 then
+            hasOutdoorSpawns = true
+            break
+        end
+    end
+    if questsByDungeon and lowerName and #lowerName >= 5 and not next(questWingNotes) and not hasOutdoorSpawns then
         -- Match targets mentioned directly inside a dungeon quest's objective/note/pickup/turnin text.
         local candidatePages = {}
         for _, zone in ipairs(spawnData and spawnData.zones or {}) do
@@ -538,7 +547,7 @@ function Dungeons.GetTargetLocations(name, spawnData, objectID, npcID)
     for journalName in pairs(knownSpots) do
         Add({ name = journalName, floors = GetNativeFloors(FindNativeMap(journalName)) }, journalName)
     end
-    if #locations == 0 then
+    if #locations == 0 and not hasOutdoorSpawns then
         for journalName in pairs(questWingNotes) do
             Add({ name = journalName, floors = GetNativeFloors(FindNativeMap(journalName)) }, journalName)
         end
