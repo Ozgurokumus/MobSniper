@@ -178,10 +178,13 @@ local function GetJournalIndex(journal)
             local x, y = spot.x, spot.y
             if type(x) ~= "number" or type(y) ~= "number" or x < 0 or x > 1 or y < 0 or y > 1 then return end
             local lower = string.lower(lmName)
+            local desc = bossDescs[lower]
+            local roomPrefix = desc and desc:match("^([^:]+):") or nil
             lmList[#lmList + 1] = {
                 name = lmName,
                 lower = lower,
-                desc = bossDescs[lower],
+                desc = desc,
+                roomPrefix = roomPrefix,
                 floor = spot.floor or 1,
                 x = x,
                 y = y,
@@ -281,6 +284,12 @@ local LANDMARK_STOPWORDS = {
     ["bring"] = true, ["travel"] = true, ["inside"] = true, ["supplied"] = true, ["around"] = true, ["several"] = true,
     ["places"] = true, ["beyond"] = true, ["early"] = true, ["their"] = true, ["there"] = true, ["where"] = true,
     ["which"] = true, ["have"] = true, ["will"] = true, ["been"] = true, ["through"] = true, ["take"] = true,
+    ["ground"] = true, ["lies"] = true, ["optional"] = true, ["introductory"] = true, ["awarded"] = true, ["starts"] = true,
+    ["boss"] = true, ["drop"] = true, ["drops"] = true, ["loot"] = true, ["item"] = true, ["chest"] = true, ["table"] = true,
+    ["behind"] = true, ["front"] = true, ["left"] = true, ["right"] = true, ["next"] = true, ["also"] = true, ["only"] = true,
+    ["must"] = true, ["first"] = true, ["second"] = true, ["third"] = true, ["last"] = true, ["once"] = true, ["dead"] = true,
+    ["open"] = true, ["door"] = true, ["gate"] = true, ["locked"] = true, ["need"] = true, ["needs"] = true, ["pick"] = true,
+    ["click"] = true, ["talk"] = true, ["speak"] = true, ["turn"] = true, ["hand"] = true, ["back"] = true, ["here"] = true,
 }
 
 local function FindLandmarkInText(landmarks, text)
@@ -311,21 +320,26 @@ local function FindLandmarkByKeywords(landmarks, targetName, questText)
     AddWords(questText, 1)
     if not next(weights) then return nil end
 
-    local best, bestScore = nil, 0
+    local best, bestScore, bestMatches = nil, 0, 0
     for _, lm in ipairs(landmarks) do
         if lm.desc then
             local score = 0
             for word, w in pairs(weights) do
-                if string.find(lm.desc, word, 1, true) then
+                if lm.roomPrefix and #word >= 5 and string.find(lm.roomPrefix, word, 1, true) then
+                    -- Exact room/wing label before ":" in FDJ boss description (e.g. "The Rookery:", "Hall of Binding:")
+                    score = score + math.max(w, 2)
+                elseif string.find(lm.desc, word, 1, true) then
                     score = score + w
                 end
             end
             if score > bestScore then
-                best, bestScore = lm, score
+                best, bestScore, bestMatches = lm, score, 1
+            elseif score > 0 and score == bestScore then
+                bestMatches = bestMatches + 1
             end
         end
     end
-    if bestScore >= 2 then return best end
+    if bestScore >= 2 or (bestScore == 1 and bestMatches == 1) then return best end
     return nil
 end
 

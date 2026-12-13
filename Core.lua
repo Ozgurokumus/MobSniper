@@ -11,6 +11,7 @@ local DEFAULTS = {
     npcIDs = {},          -- [lowerName] = npcID persistent cache so 3D portraits load instantly after /reload
     favoriteSearches = {}, -- array of { query = string, mode = string }
     savedLists = {},      -- array of { name = string, mobs = { ... } }
+    savedPlayerPresets = {}, -- array of { name = string, rules = { { classes, minLevel, maxLevel, faction }, ... } }
     recentSnipes = {},    -- array of { name, npcID, time, kind, zone, uiMapID, x, y, source, count }
     autoScan = true,      -- periodically scan nameplates, tooltips & group targets
     scanInterval = 0.5,   -- seconds
@@ -187,6 +188,7 @@ local function InitDB()
         MobSniperDB.npcIDs = {}
     end
     if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    if type(MobSniperDB.savedPlayerPresets) ~= "table" then MobSniperDB.savedPlayerPresets = {} end
     if type(MobSniperDB.playerFilter) ~= "table" then
         MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
     else
@@ -319,6 +321,7 @@ local CLASS_HEX = {
 
 function NS.GetPlayerFilter()
     if not MobSniperDB then return nil end
+    if type(MobSniperDB.savedPlayerPresets) ~= "table" then MobSniperDB.savedPlayerPresets = {} end
     if type(MobSniperDB.playerFilter) ~= "table" then
         MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
     end
@@ -380,15 +383,17 @@ function NS.AddPlayerFilterRule()
     end
     local minL = math.max(1, math.min(60, math.floor(tonumber(pf.minLevel) or 1)))
     local maxL = math.max(minL, math.min(60, math.floor(tonumber(pf.maxLevel) or 60)))
-    table.insert(pf.rules, {
+    local newRule = {
         classes = copyClasses,
         minLevel = minL,
         maxLevel = maxL,
         faction = pf.faction or "ALL",
-    })
+    }
+    table.insert(pf.rules, newRule)
     pf.enabled = true
     wipe(pf.classes)
     NS.NotifyPlayerFilterChanged()
+    Print("Added combo: |cff69ccf0" .. NS.FormatPlayerRule(newRule) .. "|r")
     return true
 end
 
@@ -397,6 +402,85 @@ function NS.RemovePlayerFilterRule(idx)
     if not pf or not idx or not pf.rules[idx] then return end
     table.remove(pf.rules, idx)
     NS.NotifyPlayerFilterChanged()
+end
+
+function NS.GetSavedPlayerPresets()
+    if not MobSniperDB then return {} end
+    if type(MobSniperDB.savedPlayerPresets) ~= "table" then MobSniperDB.savedPlayerPresets = {} end
+    return MobSniperDB.savedPlayerPresets
+end
+
+function NS.SavePlayerFilterPreset(name)
+    if type(name) ~= "string" then return false end
+    name = name:match("^%s*(.-)%s*$")
+    if name == "" then return false end
+    local active = NS.GetActivePlayerRules()
+    if #active == 0 then
+        Print("Select at least one class or combo before saving a Player Radar preset.")
+        return false
+    end
+    local rulesCopy = {}
+    for _, entry in ipairs(active) do
+        local clsCopy = {}
+        for k, v in pairs(entry.rule.classes or {}) do
+            if v then clsCopy[k] = true end
+        end
+        rulesCopy[#rulesCopy + 1] = {
+            classes = clsCopy,
+            minLevel = math.max(1, math.min(60, math.floor(tonumber(entry.rule.minLevel) or 1))),
+            maxLevel = math.max(1, math.min(60, math.floor(tonumber(entry.rule.maxLevel) or 60))),
+            faction = entry.rule.faction or "ALL",
+        }
+    end
+    local presets = NS.GetSavedPlayerPresets()
+    local lower = string.lower(name)
+    for _, p in ipairs(presets) do
+        if p.name and string.lower(p.name) == lower then
+            p.rules = rulesCopy
+            Print("Updated Player Radar preset: |cff69ccf0" .. name .. "|r (" .. #rulesCopy .. " combo" .. (#rulesCopy == 1 and "" or "s") .. ")")
+            return true
+        end
+    end
+    table.insert(presets, 1, { name = name, rules = rulesCopy })
+    Print("Saved Player Radar preset: |cff69ccf0" .. name .. "|r (" .. #rulesCopy .. " combo" .. (#rulesCopy == 1 and "" or "s") .. ")")
+    return true
+end
+
+function NS.LoadPlayerFilterPreset(idx, merge)
+    local presets = NS.GetSavedPlayerPresets()
+    local preset = presets[idx]
+    if not preset or type(preset.rules) ~= "table" then return false end
+    local pf = NS.GetPlayerFilter()
+    if not pf then return false end
+    if not merge then
+        wipe(pf.rules)
+        wipe(pf.classes)
+    end
+    for _, r in ipairs(preset.rules) do
+        local clsCopy = {}
+        for k, v in pairs(r.classes or {}) do
+            if v then clsCopy[k] = true end
+        end
+        table.insert(pf.rules, {
+            classes = clsCopy,
+            minLevel = tonumber(r.minLevel) or 1,
+            maxLevel = tonumber(r.maxLevel) or 60,
+            faction = r.faction or "ALL",
+        })
+    end
+    pf.enabled = true
+    NS.NotifyPlayerFilterChanged()
+    Print((merge and "Merged" or "Loaded") .. " Player Radar preset: |cff69ccf0" .. (preset.name or "Preset") .. "|r")
+    return true
+end
+
+function NS.DeletePlayerFilterPreset(idx)
+    local presets = NS.GetSavedPlayerPresets()
+    if presets[idx] then
+        local name = presets[idx].name or "Preset"
+        table.remove(presets, idx)
+        Print("Deleted Player Radar preset: " .. name)
+    end
 end
 
 function NS.IsPlayerFilterActive()
@@ -412,7 +496,121 @@ function NS.GetPlayerFilterSummary()
     return string.format("%d combos (%s + %d more)", #active, NS.FormatPlayerRule(active[1].rule), #active - 1)
 end
 
+function NS.BoostNameplateDistance()
+    if InCombatLockdown and InCombatLockdown() then return end
+    local getCVar = (C_CVar and C_CVar.GetCVar) or GetCVar
+    local setCVar = (C_CVar and C_CVar.SetCVar) or SetCVar
+    if not getCVar or not setCVar then return end
+    -- WoW: Forever caps nameplateMaxDistance at 45; values above 45 actually shorten plate range.
+    local cur = tonumber(getCVar("nameplateMaxDistance")) or 0
+    if cur ~= 45 then
+        pcall(setCVar, "nameplateMaxDistance", "45")
+    end
+end
+
+function NS.NeedsFriendlyNameplates()
+    if not (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()) then return false end
+    local wantsFriendly = false
+    for _, entry in ipairs(NS.GetActivePlayerRules()) do
+        local fac = entry.rule and entry.rule.faction or "ALL"
+        if fac == "ALL" or fac == "FRIENDLY" then
+            wantsFriendly = true
+            break
+        end
+    end
+    if not wantsFriendly then return false end
+    local getCVar = (C_CVar and C_CVar.GetCVar) or GetCVar
+    if not getCVar then return false end
+    return tostring(getCVar("nameplateShowFriends")) ~= "1"
+end
+
+local lastFriendlyPlateWarnAt = 0
+local function WarnFriendlyPlatesIfNeeded()
+    if not NS.NeedsFriendlyNameplates() then return end
+    local now = GetTime and GetTime() or 0
+    if lastFriendlyPlateWarnAt > 0 and (now - lastFriendlyPlateWarnAt) < 60 then return end
+    lastFriendlyPlateWarnAt = now
+    Print("|cffffbb33Tip:|r Friendly Nameplates are OFF — press |cffffd100Shift+V|r (or click |cffffd100Friendly Plates|r in the Players tab) for hands-free friendly player detection.")
+end
+
+local ignoredPlayers = {} -- [lowerName] = displayName (session ignore list for Player Radar)
+
+function NS.IsPlayerIgnored(name)
+    name = SafeString(name)
+    if not name or name == "" then return false end
+    local low = string.lower(name)
+    if ignoredPlayers[low] then return true end
+    local shortLow = low:match("^([^%s%-]+)")
+    if shortLow and ignoredPlayers[shortLow] then return true end
+    return false
+end
+
+function NS.GetIgnoredPlayers()
+    local out, seen = {}, {}
+    for _, disp in pairs(ignoredPlayers) do
+        if not seen[disp] then
+            seen[disp] = true
+            out[#out + 1] = disp
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+function NS.IgnorePlayer(name)
+    name = SafeString(name)
+    if not name or name == "" then
+        local tFull = NS.GetBestUnitName and NS.GetBestUnitName("target")
+        if tFull and SafeBool(UnitIsPlayer and UnitIsPlayer("target"), false) then
+            name = tFull
+        elseif NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.lastSpottedMob.name then
+            name = NS.lastSpottedMob.name
+        end
+    end
+    if not name or name == "" then
+        Print("Target a player (or spot one first) to skip them.")
+        return false
+    end
+    local low = string.lower(name)
+    ignoredPlayers[low] = name
+    local shortLow = low:match("^([^%s%-]+)")
+    if shortLow and shortLow ~= low then ignoredPlayers[shortLow] = name end
+
+    if NS.currentNearbyMob and NS.IsPlayerIgnored(NS.currentNearbyMob) then
+        NS.currentNearbyMob = nil
+    end
+    if NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.IsPlayerIgnored(NS.lastSpottedMob.name) then
+        NS.lastSpottedMob = nil
+    end
+    NS.UpdateSecureButton()
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.RefreshPlayerFilterUI then NS.RefreshPlayerFilterUI() end
+    Print("Skipped |cffffd100" .. name .. "|r — won't alert or target again this session.")
+    return true
+end
+
+function NS.UnignorePlayer(name)
+    name = SafeString(name)
+    if not name or name == "" then return end
+    local low = string.lower(name)
+    ignoredPlayers[low] = nil
+    local shortLow = low:match("^([^%s%-]+)")
+    if shortLow then ignoredPlayers[shortLow] = nil end
+    if NS.RefreshPlayerFilterUI then NS.RefreshPlayerFilterUI() end
+    Print("Unskipped |cffffd100" .. name .. "|r.")
+end
+
+function NS.ClearIgnoredPlayers()
+    wipe(ignoredPlayers)
+    if NS.RefreshPlayerFilterUI then NS.RefreshPlayerFilterUI() end
+    Print("Cleared skipped players list.")
+end
+
 function NS.NotifyPlayerFilterChanged()
+    if NS.IsPlayerFilterActive and NS.IsPlayerFilterActive() then
+        NS.BoostNameplateDistance()
+        WarnFriendlyPlatesIfNeeded()
+    end
     NS.UpdateSecureButton()
     if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
@@ -676,6 +874,7 @@ local function RememberWatchQuest(lower, quest)
     if type(questID) ~= "number" or questID <= 0 or type(lower) ~= "string" then return end
     if not MobSniperDB then return end
     if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    if type(MobSniperDB.savedPlayerPresets) ~= "table" then MobSniperDB.savedPlayerPresets = {} end
     if type(MobSniperDB.playerFilter) ~= "table" then
         MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
     else
@@ -1002,6 +1201,7 @@ end
 
 local function MatchesPlayerFilter(unit)
     if not NS.IsPlayerFilterActive() then return false end
+    if not UnitIsPlayer or not UnitClass then return false end
     if not SafeBool(UnitIsPlayer(unit), false) then return false end
     local classDisplay, classFile = UnitClass(unit)
     classFile = SafeString(classFile)
@@ -1015,6 +1215,44 @@ local function MatchesPlayerFilter(unit)
         end
     end
     return false
+end
+
+local function GetPlayerFactionInfo(unit)
+    local engFac, locFac
+    if UnitFactionGroup then
+        engFac, locFac = UnitFactionGroup(unit)
+        engFac = SafeString(engFac)
+        locFac = SafeString(locFac)
+    end
+    local factionName = locFac or engFac
+    local relation = nil
+    if UnitIsEnemy and SafeBool(UnitIsEnemy("player", unit), false) then
+        relation = "Enemy"
+    elseif UnitIsFriend and SafeBool(UnitIsFriend("player", unit), false) then
+        relation = "Friendly"
+    end
+    return factionName, engFac, relation
+end
+
+local function FormatFactionTag(factionName, engFac, relation, colored)
+    local parts = {}
+    if factionName and factionName ~= "" then
+        if colored then
+            local fHex = (engFac == "Horde") and "|cffff4d4d" or (engFac == "Alliance" and "|cff4da6ff" or "|cffdddddd")
+            parts[#parts + 1] = fHex .. factionName .. "|r"
+        else
+            parts[#parts + 1] = factionName
+        end
+    end
+    if relation then
+        if colored then
+            local rHex = (relation == "Enemy") and "|cffff5555" or "|cff44ff88"
+            parts[#parts + 1] = rHex .. relation .. "|r"
+        else
+            parts[#parts + 1] = relation
+        end
+    end
+    return table.concat(parts, colored and " |cff888888•|r " or ", ")
 end
 
 local function CheckUnit(unit)
@@ -1033,14 +1271,22 @@ local function CheckUnit(unit)
     elseif hasWatch and shortName and NS.IsWatchedMob(shortName) then
         matchedName = fullName or shortName
     elseif hasPlayerFilter then
-        local okP, cDisp, cFile, lvl = MatchesPlayerFilter(unit)
-        if okP and (fullName or shortName) then
-            matchedName = fullName or shortName
-            isPlayerMatch, pClassDisplay, pClassFile, pLevel = true, cDisp, cFile, lvl
+        local candName = fullName or shortName
+        if candName and not NS.IsPlayerIgnored(candName) then
+            local okP, cDisp, cFile, lvl = MatchesPlayerFilter(unit)
+            if okP then
+                matchedName = candName
+                isPlayerMatch, pClassDisplay, pClassFile, pLevel = true, cDisp, cFile, lvl
+            end
         end
     end
     if not matchedName then return nil end
     local name = matchedName
+
+    local pFaction, pEngFac, pRelation
+    if isPlayerMatch then
+        pFaction, pEngFac, pRelation = GetPlayerFactionInfo(unit)
+    end
 
     local guid = SafeString(UnitGUID(unit)) or name
     local npcID = (not isPlayerMatch) and (ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(name))) or nil
@@ -1050,6 +1296,7 @@ local function CheckUnit(unit)
     NS.lastSpottedMob = {
         name = name, time = now, npcID = npcID, unit = unit,
         isPlayer = isPlayerMatch, classFile = pClassFile, className = pClassDisplay, level = pLevel,
+        faction = pFaction, engFaction = pEngFac, relation = pRelation,
     }
     if prevSpotted ~= name then
         NS.UpdateSecureButton()
@@ -1079,9 +1326,11 @@ local function CheckUnit(unit)
             local lvlTxt = (pLevel == -1) and "??" or tostring(pLevel or "?")
             local cHex = CLASS_HEX[pClassFile] or "|cffffffff"
             local detailStr = string.format("Lv %s %s", lvlTxt, pClassDisplay or "Player")
+            local facColored = FormatFactionTag(pFaction, pEngFac, pRelation, true)
+            local facSuffix = (facColored ~= "") and (" (" .. facColored .. ")") or ""
             local coordStr = (px and py) and string.format(" (%.1f, %.1f)", px, py) or ""
-            Print(string.format("Found %s%s|r — %s%s|r%s", cHex, name, cHex, detailStr, coordStr))
-            playerSubHint = string.format("%s%s|r |cffbbbbbb• Click SNIPE or press keybind|r", cHex, detailStr)
+            Print(string.format("Found %s%s|r — %s%s|r%s%s", cHex, name, cHex, detailStr, facSuffix, coordStr))
+            playerSubHint = string.format("%s%s|r%s |cffbbbbbb• Click SNIPE|r", cHex, detailStr, (facColored ~= "") and (" |cff888888•|r " .. facColored) or "")
         end
         if NS.FlashTargetButton then
             NS.FlashTargetButton(name, npcID, unit)
@@ -1106,7 +1355,10 @@ local function GetWatchedTargetName()
     local okP, cDisp, _, lvl = MatchesPlayerFilter("target")
     if okP and (fullName or shortName) then
         local lvlTxt = (lvl == -1) and "??" or tostring(lvl or "?")
-        return string.format("%s (Lv %s %s)", fullName or shortName, lvlTxt, cDisp or "Player")
+        local pFac, pEng, pRel = GetPlayerFactionInfo("target")
+        local facPlain = FormatFactionTag(pFac, pEng, pRel, false)
+        local facPart = (facPlain ~= "") and (", " .. facPlain) or ""
+        return string.format("%s (Lv %s %s%s)", fullName or shortName, lvlTxt, cDisp or "Player", facPart)
     end
     return nil, IsSecret(rawName)
 end
@@ -1131,6 +1383,19 @@ function NS.OnSnipePingClick()
     local now = GetTime()
     local name, restrictedName
     if exists then name, restrictedName = GetWatchedTargetName() end
+    if not name and (exists == nil or restrictedName) then
+        -- Inside instances, Blizzard can hide UnitName("target") even out of combat.
+        -- If there is a single targetable mob on the Watch List, use it cleanly.
+        local singleMob = nil
+        for _, m in ipairs(MobSniperDB.watchList or {}) do
+            if not NS.IsObjectTarget(m) then
+                if singleMob then singleMob = false; break else singleMob = m end
+            end
+        end
+        if singleMob and singleMob ~= false then
+            name = singleMob
+        end
+    end
     if not name then
         if MobSniperDB.partyAnnounce and (exists == nil or restrictedName)
             and (not unreadableCalloutAt or now - unreadableCalloutAt > ANNOUNCE_COOLDOWN) then
@@ -1175,6 +1440,9 @@ local function DraftGroupCallout(name)
     elseif not msg and SafeUnitExists("target") then
         local target = GetWatchedTargetName()
         if target then msg = BuildCallout(target) end
+    end
+    if not msg and MobSniperDB and type(MobSniperDB.watchList) == "table" and #MobSniperDB.watchList == 1 then
+        msg = BuildCallout(MobSniperDB.watchList[1])
     end
     if not msg then
         Print("Use /ms announce <target name> to draft a callout.")
@@ -1328,26 +1596,33 @@ function NS.ScanNearbyUnits()
     local foundName = CheckUnit("target")
         or CheckUnit("mouseover")
         or CheckUnit("focus")
+        or CheckUnit("targettarget")
+        or CheckUnit("focustarget")
         or CheckUnit("softinteract")
 
+    local checkedPlates = {}
     if C_NamePlate and C_NamePlate.GetNamePlates then
-        local plates = C_NamePlate.GetNamePlates()
-        if plates then
+        local okP, plates = pcall(C_NamePlate.GetNamePlates, true)
+        if not okP or type(plates) ~= "table" then
+            plates = C_NamePlate.GetNamePlates()
+        end
+        if type(plates) == "table" then
             for i = 1, #plates do
-                local unitToken = SafeString(plates[i].namePlateUnitToken)
-                if unitToken then
+                local plate = plates[i]
+                local unitToken = SafeString(plate and (plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit)))
+                if unitToken and not checkedPlates[unitToken] then
+                    checkedPlates[unitToken] = true
                     local n = CheckUnit(unitToken)
                     if n and not foundName then foundName = n end
                 end
             end
         end
-    else
-        for i = 1, 40 do
-            local unit = "nameplate" .. i
-            if SafeUnitExists(unit) then
-                local n = CheckUnit(unit)
-                if n and not foundName then foundName = n end
-            end
+    end
+    for i = 1, 40 do
+        local unit = "nameplate" .. i
+        if not checkedPlates[unit] and SafeUnitExists(unit) then
+            local n = CheckUnit(unit)
+            if n and not foundName then foundName = n end
         end
     end
 
@@ -1492,6 +1767,9 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if MobSniperDB.objectGlow then
             NS.ApplyObjectGlowCVars(true, true)
         end
+        if NS.IsPlayerFilterActive and NS.IsPlayerFilterActive() then
+            NS.BoostNameplateDistance()
+        end
         if NS.Map and NS.Map.Init then
             NS.Map.Init()
         end
@@ -1587,6 +1865,9 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         end
     elseif event == "CVAR_UPDATE" and arg1 == "ActionButtonUseKeyDown" then
         NS.UpdateButtonClickRegistration()
+    elseif event == "CVAR_UPDATE" and arg1 == "nameplateShowFriends" then
+        if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+        if NS.RefreshPlayerFilterUI then NS.RefreshPlayerFilterUI() end
     end
 end)
 
@@ -1632,6 +1913,14 @@ SlashCmdList["MOBSNIPER"] = function(msg)
     elseif cmd == "unpin" or cmd == "clearpin" then
         if NS.Map and NS.Map.ClearWaypoint then
             NS.Map.ClearWaypoint()
+        end
+    elseif cmd == "skip" then
+        NS.IgnorePlayer(rest ~= "" and rest or nil)
+    elseif cmd == "unskip" then
+        if rest ~= "" then
+            NS.UnignorePlayer(rest)
+        else
+            NS.ClearIgnoredPlayers()
         end
     elseif cmd == "map" then
         if NS.Map then

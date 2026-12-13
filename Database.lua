@@ -2049,13 +2049,16 @@ function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID, sources
     local groupMembers = inGroup and GetCurrentGroupMembers() or {}
     local myName = UnitName and UnitName("player")
     if type(myName) == "string" then myName = myName:match("^([^%-]+)") or myName else myName = nil end
+    local myFullName = NS.GetBestUnitName and NS.GetBestUnitName("player") or nil
+    local myFirst = myName and myName:match("^([^%s]+)") or nil
     local qc = inGroup and GetQuestieComms() or nil
     local qp = inGroup and GetQuestiePlayer() or nil
 
     local function isTeammate(playerName)
         if type(playerName) ~= "string" or playerName == "" then return false, nil end
         local short = playerName:match("^([^%-]+)") or playerName
-        if myName and short == myName then return false, nil end
+        if (myName and short == myName) or (myFullName and short == myFullName) then return false, nil end
+        if myFirst and short:match("^([^%s]+)") == myFirst and myFullName and short == myFullName then return false, nil end
         if groupMembers[short] then return true, short end
         if qp and qp.GetPartyMemberByName then
             local ok, info = pcall(qp.GetPartyMemberByName, qp, short)

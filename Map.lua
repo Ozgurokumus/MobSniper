@@ -713,9 +713,24 @@ local function SetPinHovered(pin, hovered)
     end
 end
 
+local function GetLocalPlayerNameTag()
+    local myName = (NS.GetBestUnitName and NS.GetBestUnitName("player")) or (UnitName and UnitName("player")) or "You"
+    if (issecretvalue and issecretvalue(myName)) or type(myName) ~= "string" or myName == "" then myName = "You" end
+    local _, cls
+    if UnitClass then _, cls = UnitClass("player") end
+    if issecretvalue and issecretvalue(cls) then cls = nil end
+    local hex = "|cff44ff88"
+    if cls and RAID_CLASS_COLORS and RAID_CLASS_COLORS[cls] then
+        local c = RAID_CLASS_COLORS[cls]
+        hex = string.format("|cff%02x%02x%02x", math.floor((c.r or 1) * 255), math.floor((c.g or 1) * 255), math.floor((c.b or 1) * 255))
+    end
+    return hex .. myName .. "|r"
+end
+
 function Map.AddQuestProgressLines(tooltip, quests, showStatus)
     if not quests or #quests == 0 then return end
     local limit = showStatus and 5 or 3
+    local selfTag = nil
     for i = 1, math.min(#quests, limit) do
         local q = quests[i]
         local lvlPrefix = (q.level and q.level > 0) and string.format("[%d] ", q.level) or ""
@@ -729,14 +744,20 @@ function Map.AddQuestProgressLines(tooltip, quests, showStatus)
             tag = " |cff33ee66(Complete)|r"
         end
         tooltip:AddLine(lvlPrefix .. (q.title or "Quest") .. tag, 1, 0.82, 0)
+        local hasTeammates = q.teammates and #q.teammates > 0
+        if hasTeammates and not selfTag then
+            selfTag = GetLocalPlayerNameTag()
+        end
         for _, obj in ipairs(q.objectives or {}) do
-            if obj.finished then
-                tooltip:AddLine("  - " .. obj.text, 0.35, 0.92, 0.45)
+            local r, g, b = 0.92, 0.94, 0.96
+            if obj.finished then r, g, b = 0.35, 0.92, 0.45 end
+            if hasTeammates and tooltip.AddDoubleLine then
+                tooltip:AddDoubleLine("  - " .. obj.text, selfTag, r, g, b, 1, 1, 1)
             else
-                tooltip:AddLine("  - " .. obj.text, 0.92, 0.94, 0.96)
+                tooltip:AddLine("  - " .. obj.text, r, g, b)
             end
         end
-        if q.teammates and #q.teammates > 0 then
+        if hasTeammates then
             for j = 1, math.min(#q.teammates, 6) do
                 local tm = q.teammates[j]
                 local nameTag = (tm.color or "|cffaaccee") .. (tm.player or "Party") .. "|r"
