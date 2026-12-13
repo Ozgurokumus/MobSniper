@@ -58,6 +58,9 @@ local ICON_OBJECT = 132594
 local currentMode = "ALL"
 local currentResults = {}
 local expandedKeys = {}
+local collapsedQuestAreas = {}
+local questAreaRowPool = {}
+local questAreaSearchKey
 local headerRowPool = {}
 local subRowPool = {}
 local activeCheckboxes = {} -- { cb = CheckButton, mobName = string }
@@ -854,7 +857,8 @@ local function CreatePreviewCard()
         local curZone = sideState.zones[sideState.zoneIdx]
         local zMapID = curZone and curZone.uiMapID
         local viewX, viewY
-        if p.miniMap and p.miniMap.GetViewCenterCoords then
+        -- Only pass mini-map camera center if the user explicitly zoomed in (never pass default 1.0x center 50,50!)
+        if p.miniMap and p.miniMap.zoom and p.miniMap.zoom > 1.05 and p.miniMap.GetViewCenterCoords then
             viewX, viewY = p.miniMap:GetViewCenterCoords()
         end
         NS.Map.OpenWorldMapToMob(sideState.mobName, sideState.npcID, zMapID, sideState.objectID, viewX, viewY)
@@ -1378,6 +1382,24 @@ end
 --------------------------------------------------------------------------------
 -- Search Results & Watch List Rendering
 --------------------------------------------------------------------------------
+local function GetQuestAreaRow(idx)
+    local row = questAreaRowPool[idx]
+    if row then return row end
+
+    row = CreateFlatButton(resultsContent, 468, 24)
+    row.count = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    row.count:SetPoint("RIGHT", row, "RIGHT", -10, 0)
+    row.text:ClearAllPoints()
+    row.text:SetPoint("LEFT", row, "LEFT", 9, 0)
+    row.text:SetPoint("RIGHT", row.count, "LEFT", -10, 0)
+    row.text:SetJustifyH("LEFT")
+    row.text:SetWordWrap(false)
+    row.text:SetTextColor(GetAccentColor())
+
+    questAreaRowPool[idx] = row
+    return row
+end
+
 local function GetHeaderRow(idx)
     local row = headerRowPool[idx]
     if row then return row end
@@ -1615,16 +1637,10 @@ local function UpdateScrollModels(scrollFrame, modelRows)
     end
 end
 
-local function RenderResults()
-    if not resultsContent then return end
+local RenderResults
 
-    wipe(activeCheckboxes)
-    wipe(activeResultModelRows)
-    local yOffset = 0
-    local headerIdx = 0
-    local subIdx = 0
-
-    for _, item in ipairs(currentResults) do
+local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
+    for _, item in ipairs(items) do
         headerIdx = headerIdx + 1
         local row = GetHeaderRow(headerIdx)
         local rowKey = (item.kind or "") .. ":" .. (item.title or "")
@@ -1634,7 +1650,8 @@ local function RenderResults()
         local isExpanded = isMulti and expandedKeys[rowKey]
 
         row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", resultsContent, "TOPLEFT", 0, -yOffset)
+        row:SetPoint("TOPLEFT", resultsContent, "TOPLEFT", inset, -yOffset)
+        row:SetWidth(468 - inset)
 
         local tagColor = TAG_COLORS[item.kind] or "|cffffffff"
         row.model:Hide()
@@ -1858,7 +1875,8 @@ local function RenderResults()
                 subIdx = subIdx + 1
                 local sub = GetSubRow(subIdx)
                 sub:ClearAllPoints()
-                sub:SetPoint("TOPLEFT", resultsContent, "TOPLEFT", 12, -yOffset)
+                sub:SetPoint("TOPLEFT", resultsContent, "TOPLEFT", 12 + inset, -yOffset)
+                sub:SetWidth(454 - inset)
                 sub.model:Hide()
                 sub.model._loadedNPCID = nil
                 sub.icon:Show()
@@ -1907,7 +1925,64 @@ local function RenderResults()
             yOffset = yOffset + 4
         end
     end
+    return yOffset, headerIdx, subIdx
+end
 
+local function GroupResultsByQuestArea(results)
+    local sections, byArea = {}, {}
+    for _, item in ipairs(results) do
+        local area = item.area
+        local section
+        if area then
+            section = byArea[area]
+            if not section then
+                section = { area = area, items = {} }
+                byArea[area] = section
+                sections[#sections + 1] = section
+            end
+        else
+            section = sections[#sections]
+            if not section or section.area then
+                section = { items = {} }
+                sections[#sections + 1] = section
+            end
+        end
+        section.items[#section.items + 1] = item
+    end
+    return sections
+end
+
+RenderResults = function()
+    if not resultsContent then return end
+
+    wipe(activeCheckboxes)
+    wipe(activeResultModelRows)
+    local yOffset, headerIdx, subIdx, areaIdx = 0, 0, 0, 0
+    for _, section in ipairs(GroupResultsByQuestArea(currentResults)) do
+        local area = section.area
+        local collapsed = area and collapsedQuestAreas[area]
+        if area then
+            areaIdx = areaIdx + 1
+            local row = GetQuestAreaRow(areaIdx)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", resultsContent, "TOPLEFT", 0, -yOffset)
+            row:SetText((collapsed and ">  " or "v  ") .. area)
+            row.count:SetText(string.format("%d quest%s", #section.items, #section.items == 1 and "" or "s"))
+            row:SetScript("OnClick", function()
+                collapsedQuestAreas[area] = not collapsedQuestAreas[area]
+                RenderResults()
+            end)
+            row:Show()
+            yOffset = yOffset + 27
+        end
+        if not collapsed then
+            yOffset, headerIdx, subIdx = RenderResultRows(section.items, yOffset, headerIdx, subIdx, area and 8 or 0)
+        end
+    end
+
+    for i = areaIdx + 1, #questAreaRowPool do
+        questAreaRowPool[i]:Hide()
+    end
     for i = headerIdx + 1, #headerRowPool do
         headerRowPool[i].model:Hide()
         headerRowPool[i]:Hide()
@@ -1927,7 +2002,17 @@ local function RunSearch()
         mainFrame.statusText:SetText(NS.DB.HasQuestie() and "|cff44ff44Questie DB Active|r" or "|cffffaa00Quest Log + Manual Mode|r")
     end
     local query = searchBox:GetText() or ""
+    local areaSearchKey = currentMode .. ":" .. string.lower(query:match("^%s*(.-)%s*$"))
+    if areaSearchKey ~= questAreaSearchKey then
+        questAreaSearchKey = areaSearchKey
+        wipe(collapsedQuestAreas)
+    end
     if searchPlaceholder then
+        if currentMode == "ACTIVE" or currentMode == "QUEST" then
+            searchPlaceholder:SetText("Search quests by name or area...")
+        else
+            searchPlaceholder:SetText("Search by quest, area, drop, mob, or object...")
+        end
         if query == "" then searchPlaceholder:Show() else searchPlaceholder:Hide() end
     end
     UpdateFavStarButton()
@@ -2296,7 +2381,6 @@ local function CreateMainFrame()
 
     searchPlaceholder = searchBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     searchPlaceholder:SetPoint("LEFT", searchBox, "LEFT", 2, 0)
-    searchPlaceholder:SetText("Type quest, drop item, mob, or ground object/cache/herb (auto-searches)...")
 
     searchBox:SetScript("OnEditFocusGained", function()
         local r, g, b = GetAccentColor()
@@ -2664,6 +2748,7 @@ function NS.OpenForQuest(questID, questTitle)
         if (questID and item.questID == questID) or (title and item.title and string.find(string.lower(item.title), string.lower(title), 1, true)) then
             local rowKey = (item.kind or "") .. ":" .. (item.title or "")
             expandedKeys[rowKey] = true
+            if item.area then collapsedQuestAreas[item.area] = nil end
             break
         end
     end

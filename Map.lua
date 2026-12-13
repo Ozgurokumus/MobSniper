@@ -371,11 +371,28 @@ local function ComputeSpawnFocus(zones, preferredUiMapID, pMap, px, py)
 
     local span = math.max(maxX - minX, maxY - minY)
     local fx, fy
+    local beaconX, beaconY
     if bestDistSq then
         -- Focus on nearest spawn when player is in the same zone
         fx, fy = bestPt[1], bestPt[2]
+        beaconX, beaconY = bestPt[1], bestPt[2]
     else
         fx, fy = (minX + maxX) * 0.5, (minY + maxY) * 0.5
+        -- Only show the pulsing focus ring on a REAL spawn coordinate (never empty midpoint terrain!)
+        if #pts == 1 then
+            beaconX, beaconY = pts[1][1], pts[1][2]
+        elseif span <= 14 then
+            local nearPt, nearD = pts[1], nil
+            for _, pt in ipairs(pts) do
+                local dx, dy = pt[1] - fx, pt[2] - fy
+                local d2 = dx * dx + dy * dy
+                if not nearD or d2 < nearD then
+                    nearD = d2
+                    nearPt = pt
+                end
+            end
+            beaconX, beaconY = nearPt[1], nearPt[2]
+        end
     end
     -- Recommend tight zoom for single/clustered spawns, wider for zone-wide spawns
     local zoomFrac
@@ -388,7 +405,7 @@ local function ComputeSpawnFocus(zones, preferredUiMapID, pMap, px, py)
     else
         zoomFrac = 0.20
     end
-    return chosenZone.uiMapID, fx, fy, zoomFrac, span
+    return chosenZone.uiMapID, fx, fy, zoomFrac, span, beaconX, beaconY
 end
 
 local function PanAndZoomWorldMap(uiMapID, normX, normY, zoomFrac, span)
@@ -437,6 +454,7 @@ end
 function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focusX, focusY)
     local targetMap = preferredUiMapID
     local fx, fy, zoomFrac, spawnSpan = focusX, focusY, 0.72, 6
+    local beaconX, beaconY = nil, nil
     local pMap, px, py
     if NS.DB and NS.DB.GetPlayerMapCoords then
         pMap, px, py = NS.DB.GetPlayerMapCoords()
@@ -445,7 +463,7 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
     if NS.DB and mobName then
         local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, npcID, objectID) or NS.DB.GetMobSpawnData(mobName, npcID)
         if data and data.zones then
-            local zMap, cx, cy, zf, sp = ComputeSpawnFocus(data.zones, preferredUiMapID, pMap, px, py)
+            local zMap, cx, cy, zf, sp, bx, by = ComputeSpawnFocus(data.zones, preferredUiMapID, pMap, px, py)
             if zMap then
                 if targetMap and targetMap ~= zMap then
                     -- Provided preferredUiMapID did not match any spawn zone (e.g. player on another continent)
@@ -453,6 +471,7 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
                 end
                 targetMap = zMap
                 spawnSpan = sp or spawnSpan
+                beaconX, beaconY = bx, by
                 if not fx or not fy then
                     fx, fy = cx, cy
                     zoomFrac = zf
@@ -474,13 +493,14 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
                     end
                 end
             end
-            local zMap, cx, cy, zf, sp = ComputeSpawnFocus(allZones, preferredUiMapID, pMap, px, py)
+            local zMap, cx, cy, zf, sp, bx, by = ComputeSpawnFocus(allZones, preferredUiMapID, pMap, px, py)
             if zMap then
                 if targetMap and targetMap ~= zMap then
                     fx, fy = nil, nil
                 end
                 targetMap = zMap
                 spawnSpan = sp or spawnSpan
+                beaconX, beaconY = bx, by
                 if not fx or not fy then
                     fx, fy = cx, cy
                     zoomFrac = zf
@@ -504,9 +524,13 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
         pcall(WorldMapFrame.SetMapID, WorldMapFrame, targetMap)
     end
 
-    -- Auto-zoom & pan World Map (or glide OpenMap!) directly onto the spawn point + show focus beacon
+    -- Auto-zoom & pan World Map (or glide OpenMap!) directly onto the spawn point; only place the pulsing ring on a real spawn!
     if targetMap and targetMap > 0 and type(fx) == "number" and type(fy) == "number" then
-        worldFocusTarget = { uiMapID = targetMap, x = fx, y = fy, expires = (GetTime and GetTime() or 0) + 5.0 }
+        if type(beaconX) == "number" and type(beaconY) == "number" then
+            worldFocusTarget = { uiMapID = targetMap, x = beaconX, y = beaconY, expires = (GetTime and GetTime() or 0) + 5.0 }
+        else
+            worldFocusTarget = nil
+        end
         if C_Timer and C_Timer.After then
             C_Timer.After(0.06, function()
                 PanAndZoomWorldMap(targetMap, fx / 100, fy / 100, zoomFrac, spawnSpan)
@@ -687,7 +711,8 @@ local function AppendQuestProgressToTooltip(tooltip, targetName, npcID, objectID
                 local nameTag = (tm.color or "|cffaaccee") .. (tm.player or "Party") .. "|r"
                 local progCol = tm.finished and "|cff55dd66" or "|cffffd888"
                 local indent = q.isPartyOnly and "  - " or "    • "
-                tooltip:AddLine(string.format("%s%s: %s%s|r", indent, nameTag, progCol, tm.text or ""), 0.85, 0.85, 0.85)
+                tooltip:AddDoubleLine(indent .. progCol .. (tm.text or "") .. "|r", nameTag,
+                    0.85, 0.85, 0.85, 1, 1, 1)
             end
         end
     end

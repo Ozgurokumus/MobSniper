@@ -4,6 +4,7 @@ NS.DB = DB
 
 local MAX_RESULTS_PER_CATEGORY = 50
 local MAX_TOTAL_RESULTS = 80
+local OTHER_QUESTS = "Other Quests"
 
 local cachedQuestieDB = nil
 local cachedZoneDB = nil
@@ -14,6 +15,8 @@ local objectIDByName = {}
 -- Lazy name caches so repeated searches never re-deserialize QuestieDB
 local questNameCache = {}      -- [questID] = name or false
 local questLowerCache = {}     -- [questID] = lowerName
+local questAreaByID = {}       -- [questID] = quest group name
+local questAreaByZone = {}     -- [zoneOrSort] = quest group name
 local itemNameCache = {}       -- [itemID]  = name or false
 local itemLowerCache = {}      -- [itemID]  = lowerName
 local npcNameCache = {}        -- [npcID]   = name or false
@@ -295,6 +298,34 @@ function DB.GetZoneName(uiMapID, areaID)
         end
     end
     return "Unknown Zone"
+end
+
+local function GetQuestAreaName(qdb, questID)
+    if not qdb or not questID then return OTHER_QUESTS end
+    if questAreaByID[questID] then return questAreaByID[questID] end
+
+    local areaID = SafeQuery(qdb.QueryQuestSingle, questID, "zoneOrSort")
+    if type(areaID) ~= "number" then return OTHER_QUESTS end
+
+    local name = questAreaByZone[areaID]
+    if not name then
+        if areaID > 0 then
+            name = DB.GetZoneName(DB.AreaIdToUiMapId(areaID), areaID)
+            if name == "Unknown Zone" then
+                local zoneDB = GetZoneDB()
+                name = zoneDB and SafeQuery(zoneDB.GetZoneName, areaID)
+                if name == "Unknown Zone" then name = nil end
+            end
+        elseif areaID < 0 then
+            local zoneDB = GetZoneDB()
+            name = zoneDB and SafeQuery(zoneDB.GetCategoryName, areaID)
+            if name == "Unknown Category" then name = nil end
+        end
+        if type(name) ~= "string" or name == "" then name = OTHER_QUESTS end
+        questAreaByZone[areaID] = name
+    end
+    questAreaByID[questID] = name
+    return name
 end
 
 function DB.GetPlayerMapCoords()
@@ -1650,12 +1681,15 @@ end
 -- Reads active quests using modern C_QuestLog (WoW: Forever 1.60.x) with Classic fallback
 local function IterateQuestLog()
     local quests = {}
+    local area
 
     if C_QuestLog and C_QuestLog.GetNumQuestLogEntries and C_QuestLog.GetInfo then
         local numEntries = C_QuestLog.GetNumQuestLogEntries() or 0
         for i = 1, numEntries do
             local info = C_QuestLog.GetInfo(i)
-            if info and not info.isHeader and info.title then
+            if info and info.isHeader then
+                area = info.title
+            elseif info and info.title then
                 local objs = {}
                 if info.questID and C_QuestLog.GetQuestObjectives then
                     local rawObjs = C_QuestLog.GetQuestObjectives(info.questID)
@@ -1673,6 +1707,7 @@ local function IterateQuestLog()
                     title = info.title,
                     level = info.level or 0,
                     questID = info.questID,
+                    area = area,
                     objectives = objs,
                 }
             end
@@ -1681,7 +1716,9 @@ local function IterateQuestLog()
         local numEntries = GetNumQuestLogEntries() or 0
         for i = 1, numEntries do
             local title, level, _, isHeader, _, _, _, questID = GetQuestLogTitle(i)
-            if not isHeader and title then
+            if isHeader then
+                area = title
+            elseif title then
                 local objs = {}
                 local numObj = GetNumQuestLeaderBoards and GetNumQuestLeaderBoards(i) or 0
                 for j = 1, numObj do
@@ -1698,6 +1735,7 @@ local function IterateQuestLog()
                     title = title,
                     level = level or 0,
                     questID = questID,
+                    area = area,
                     objectives = objs,
                 }
             end
@@ -1710,15 +1748,18 @@ end
 function DB.GetActiveQuests(filterLower)
     local results = {}
     local quests = IterateQuestLog()
+    local qdb = GetQuestieDB()
 
     for _, q in ipairs(quests) do
+        local area = q.area or GetQuestAreaName(qdb, q.questID)
         local matchesFilter = (not filterLower or filterLower == "")
             or string.find(string.lower(q.title), filterLower, 1, true)
+            or string.find(string.lower(area), filterLower, 1, true)
 
         local mobs, seen = {}, {}
         local sourceKind = "none"
 
-        if q.questID and q.questID > 0 and DB.HasQuestie() then
+        if q.questID and q.questID > 0 and qdb then
             local qMobs, qKind = DB.GetMobsForQuestID(q.questID, true, q.objectives)
             sourceKind = qKind or "none"
             for _, m in ipairs(qMobs) do
@@ -1781,6 +1822,7 @@ function DB.GetActiveQuests(filterLower)
                 subtitle = subtitle,
                 mobs = mobs,
                 questID = q.questID,
+                area = area,
                 icon = ICON_QUEST_ACTIVE,
             }
         end
@@ -2375,8 +2417,7 @@ end
 
 local function AppendPrioritized(results, buckets, limit)
     local added = 0
-    for tier = 1, 3 do
-        local list = buckets[tier]
+    for _, list in ipairs(buckets) do
         for i = 1, #list do
             if added >= limit or #results >= MAX_TOTAL_RESULTS then
                 return
@@ -2391,7 +2432,7 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, ste
     local qdb = GetQuestieDB()
     if not qdb or type(qdb.QuestPointers) ~= "table" then return end
 
-    local buckets = { {}, {}, {} }
+    local buckets = { {}, {}, {}, {}, {}, {} }
     local checked = 0
     for questID in pairs(qdb.QuestPointers) do
         checked = checked + 1
@@ -2416,8 +2457,20 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, ste
             end
 
             if name and lowerName then
-                local tier = GetMatchTier(lowerName, queryLower)
-                if tier and (tier == 1 or (tier == 2 and #buckets[2] < limit) or (tier == 3 and #buckets[3] < limit)) then
+                local area = GetQuestAreaName(qdb, questID)
+                local titleTier = GetMatchTier(lowerName, queryLower)
+                local areaTier = GetMatchTier(string.lower(area), queryLower)
+                local tier
+                if titleTier == 1 then
+                    tier = 1
+                elseif areaTier == 1 then
+                    tier = 2
+                elseif titleTier then
+                    tier = 1 + titleTier
+                elseif areaTier then
+                    tier = 3 + areaTier
+                end
+                if tier and #buckets[tier] < limit then
                     local mobs, sourceKind = DB.GetMobsForQuestID(questID)
                     local level = SafeQuery(qdb.QueryQuestSingle, questID, "questLevel") or 0
                     local prefix = ""
@@ -2446,6 +2499,7 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, ste
                         subtitle = subtitle,
                         mobs = mobs,
                         questID = questID,
+                        area = area,
                         icon = ICON_QUEST_DB,
                     }
                     seenQuestIDs[questID] = true
