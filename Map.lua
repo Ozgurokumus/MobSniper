@@ -187,7 +187,14 @@ function Map.ClearWaypoint(silent)
     return hadAny
 end
 
-function Map.SetWaypoint(uiMapID, x, y, label, yards)
+local function CanSetNativeWaypoint(uiMapID)
+    if not C_Map or not C_Map.SetUserWaypoint or not UiMapPoint or not UiMapPoint.CreateFromCoordinates then return false end
+    if not C_Map.CanSetUserWaypointOnMap then return true end
+    local ok, canSet = pcall(C_Map.CanSetUserWaypointOnMap, uiMapID)
+    return ok and canSet == true
+end
+
+function Map.SetWaypoint(uiMapID, x, y, label, yards, destinationName)
     if type(uiMapID) ~= "number" or uiMapID <= 0 or type(x) ~= "number" or type(y) ~= "number" then
         return false
     end
@@ -203,11 +210,11 @@ function Map.SetWaypoint(uiMapID, x, y, label, yards)
     end
 
     -- Native Blizzard 3D SuperTrack pin (supported on WoW: Forever 1.60.x)
-    if C_Map and C_Map.SetUserWaypoint and UiMapPoint and UiMapPoint.CreateFromCoordinates then
+    if CanSetNativeWaypoint(uiMapID) then
         local okPoint, pt = pcall(UiMapPoint.CreateFromCoordinates, uiMapID, x / 100, y / 100)
         if okPoint and pt then
-            local okSet = pcall(C_Map.SetUserWaypoint, pt)
-            if okSet then
+            local okSet, didSet = pcall(C_Map.SetUserWaypoint, pt)
+            if okSet and didSet ~= false then
                 setAny = true
                 if C_SuperTrack and C_SuperTrack.SetSuperTrackedUserWaypoint then
                     pcall(C_SuperTrack.SetSuperTrackedUserWaypoint, true)
@@ -223,7 +230,7 @@ function Map.SetWaypoint(uiMapID, x, y, label, yards)
     end
     if TomTom and TomTom.AddWaypoint then
         local okTT, uid = pcall(TomTom.AddWaypoint, TomTom, uiMapID, x / 100, y / 100, {
-            title = label or "MobSniper Target",
+            title = destinationName or label or "MobSniper Target",
             persistent = false,
             minimap = true,
             world = true,
@@ -241,7 +248,8 @@ function Map.SetWaypoint(uiMapID, x, y, label, yards)
         if NS.RefreshPinButtons then NS.RefreshPinButtons() end
     end
 
-    local tag = label and ("|cffffd100" .. label .. "|r ") or ""
+    local displayName = destinationName or label
+    local tag = displayName and ("|cffffd100" .. displayName .. "|r ") or ""
     local distTxt = yards and string.format(" |cffaaaaaa(~%d yds)|r", yards) or ""
     if setAny then
         NS.Print(string.format("Pinned %sin |cff44ddff%s|r (%.1f, %.1f)%s.", tag, zoneName, x, y, distTxt))
@@ -263,20 +271,38 @@ function Map.OnUserWaypointUpdated()
     if NS.RefreshPinButtons then NS.RefreshPinButtons() end
 end
 
-function Map.PinNearestForMob(mobName, npcID, objectID)
+function Map.PinNearestForMob(mobName, npcID, objectID, exact)
     if not NS.DB or not mobName then return false end
-    local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, npcID, objectID) or NS.DB.GetMobSpawnData(mobName, npcID)
+    local data = NS.DB.GetSpawnData(mobName, npcID, objectID, exact)
+    local pMap, px, py = NS.DB.GetPlayerMapCoords()
+    local nearest = data and NS.DB.FindNearestSpawn(data, pMap, px, py)
+    local dungeons, dungeonZones, nearestDungeon
+    if NS.Dungeons then dungeons, dungeonZones = NS.Dungeons.GetTargetLocations(mobName, data, objectID, npcID) end
+    if nearest and dungeonZones then
+        for zone, dungeon in pairs(dungeonZones) do
+            if zone.areaID == nearest.areaID and zone.uiMapID == nearest.uiMapID then nearestDungeon = dungeon; break end
+        end
+    end
+    if nearest and (not nearestDungeon or (nearest.sameZone and CanSetNativeWaypoint(nearest.uiMapID))) then
+        return Map.SetWaypoint(nearest.uiMapID, nearest.x, nearest.y, mobName, nearest.yards)
+    end
+
+    if dungeons then
+        local inInstance = IsInInstance and IsInInstance()
+        for _, dungeon in ipairs(nearestDungeon and { nearestDungeon } or dungeons) do
+            if not inInstance then
+                local entrance = NS.Dungeons.GetEntrance(dungeon)
+                if entrance and Map.SetWaypoint(entrance.uiMapID, entrance.x, entrance.y, mobName, nil, (dungeon.name or "Dungeon") .. " entrance") then return true end
+            end
+        end
+        if #dungeons > 0 and NS.ShowDungeonPreview and NS.ShowDungeonPreview(mobName, npcID, objectID, exact) then return true end
+    end
     if not data then
         NS.Print("No spawn coordinates found in Questie DB for |cffffd100" .. mobName .. "|r.")
-        return false
-    end
-    local pMap, px, py = NS.DB.GetPlayerMapCoords()
-    local nearest = NS.DB.FindNearestSpawn(data, pMap, px, py)
-    if not nearest then
+    else
         NS.Print("No map coordinates available for |cffffd100" .. mobName .. "|r.")
-        return false
     end
-    return Map.SetWaypoint(nearest.uiMapID, nearest.x, nearest.y, mobName, nearest.yards)
+    return false
 end
 
 -- Finds and pins the absolute nearest spawn across ALL targets in the Watch List
@@ -477,6 +503,9 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
                     zoomFrac = zf
                 end
             end
+        end
+        if not fx and NS.ShowDungeonPreview and NS.ShowDungeonPreview(mobName, npcID, objectID) then
+            return true
         end
     elseif NS.DB and NS.GetWatchList then
         -- Watch List mode: focus on nearest watched spawn in preferred/player zone
@@ -684,16 +713,18 @@ local function SetPinHovered(pin, hovered)
     end
 end
 
-local function AppendQuestProgressToTooltip(tooltip, targetName, npcID, objectID)
-    if not tooltip or not targetName or not NS.DB or not NS.DB.GetActiveQuestProgressForTarget then return end
-    local quests = NS.DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
+function Map.AddQuestProgressLines(tooltip, quests, showStatus)
     if not quests or #quests == 0 then return end
-    for i = 1, math.min(#quests, 3) do
+    local limit = showStatus and 5 or 3
+    for i = 1, math.min(#quests, limit) do
         local q = quests[i]
         local lvlPrefix = (q.level and q.level > 0) and string.format("[%d] ", q.level) or ""
         local tag = ""
         if q.isPartyOnly then
             tag = " |cff66ccff(Party)|r"
+        elseif showStatus and q.status then
+            local color = q.status == "Not in quest log" and "|cffaaaaaa" or (q.allFinished or q.status == "Turned in") and "|cff33ee66" or "|cff66ccff"
+            tag = " " .. color .. "(" .. q.status .. ")|r"
         elseif q.allFinished then
             tag = " |cff33ee66(Complete)|r"
         end
@@ -716,6 +747,12 @@ local function AppendQuestProgressToTooltip(tooltip, targetName, npcID, objectID
             end
         end
     end
+    if showStatus and #quests > limit then tooltip:AddLine(string.format("%d more linked quests", #quests - limit), 0.67, 0.67, 0.67) end
+end
+
+local function AppendQuestProgressToTooltip(tooltip, targetName, npcID, objectID)
+    if not tooltip or not targetName or not NS.DB or not NS.DB.GetActiveQuestProgressForTarget then return end
+    Map.AddQuestProgressLines(tooltip, NS.DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID))
 end
 
 --------------------------------------------------------------------------------
@@ -1882,7 +1919,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
         if NS.DB and NS.DB.GetPlayerMapCoords then
             pMap, px, py = NS.DB.GetPlayerMapCoords()
         end
-        if pMap == box.currentUiMapID and px and py then
+        if pMap == box.currentUiMapID and px and py and px >= 0 and px <= 100 and py >= 0 and py <= 100 then
             local cw, ch = w * box.zoom, h * box.zoom
             pDot:ClearAllPoints()
             pDot:SetPoint("CENTER", drawLayer, "TOPLEFT", (px / 100) * cw, -(py / 100) * ch)
@@ -2178,16 +2215,15 @@ function Map.CreateMiniMapWidget(parent, width, height)
     local lastClickTime = 0
 
     local function OnWheel(_, delta)
-        if not box.currentUiMapID or box.currentUiMapID <= 0 then return end
+        if not delta or delta == 0 or not (box._artMeta or box.currentUiMapID) then return end
         local u, v = CursorToBoxUV(box)
-        local factor = (delta > 0) and 1.30 or (1 / 1.30)
-        box:ZoomAtUV(box.zoom * factor, u, v)
+        box:ZoomAtUV(box.zoom * 1.30^delta, u, v)
     end
     box:SetScript("OnMouseWheel", OnWheel)
     clickCatch:SetScript("OnMouseWheel", OnWheel)
 
     clickCatch:SetScript("OnMouseDown", function(_, button)
-        if button == "LeftButton" and box.currentUiMapID and box.currentUiMapID > 0 then
+        if button == "LeftButton" and (box._artMeta or box.currentUiMapID) then
             local cx, cy = GetCursorPosition()
             local eff = clickCatch:GetEffectiveScale() or 1
             dragStartX, dragStartY = cx / eff, cy / eff
@@ -2206,7 +2242,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
         local wasDrag = dragMoved
         isDragging = false
         dragMoved = false
-        if wasDrag or not box.currentUiMapID or box.currentUiMapID <= 0 then return end
+        if wasDrag or not (box._artMeta or box.currentUiMapID) then return end
 
         local u, v, inside = CursorToBoxUV(box)
         if not inside then return end
@@ -2226,7 +2262,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
         -- Single click drops 3D SuperTrack waypoint at exact zoomed map coordinate
         local nx = (box.panX + u / box.zoom) * 100
         local ny = (box.panY + v / box.zoom) * 100
-        if nx >= 0 and nx <= 100 and ny >= 0 and ny <= 100 then
+        if box.currentUiMapID and box.currentUiMapID > 0 and nx >= 0 and nx <= 100 and ny >= 0 and ny <= 100 then
             Map.SetWaypoint(box.currentUiMapID, nx, ny, box.currentLabel or "MobSniper Pin")
         end
     end)
@@ -2259,7 +2295,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
             end
         end
 
-        if box._isHovering and box.currentUiMapID and box.currentUiMapID > 0 then
+        if box._isHovering and (box._artMeta or box.currentUiMapID) then
             local u, v, inside = CursorToBoxUV(box)
             if inside then
                 local mx = (box.panX + u / box.zoom) * 100
@@ -2275,10 +2311,40 @@ function Map.CreateMiniMapWidget(parent, width, height)
         end
     end)
 
-    function box:SetZoneArt(uiMapID)
-        local mapChanged = (self.currentUiMapID ~= uiMapID)
+    local function LoadArtTile(index, file, right, bottom)
+        if not file then return false end
+        local tex = box.artTiles[index]
+        if not tex then
+            tex = artLayer:CreateTexture(nil, "BACKGROUND")
+            box.artTiles[index] = tex
+        end
+        if tex:SetTexture(file) == false then return false end
+        tex:SetTexCoord(0, right or 1, 0, bottom or 1)
+        tex:SetAlpha(0.92)
+        tex:Show()
+        return true
+    end
+
+    local function LoadTiledArt(textures, lw, lh, tw, th)
+        if type(textures) ~= "table" or not lw or lw <= 0 or not lh or lh <= 0 or not tw or tw <= 0 or not th or th <= 0 then
+            return false
+        end
+        local cols, rows = math.ceil(lw / tw), math.ceil(lh / th)
+        local anyArt = false
+        for i = 1, cols * rows do
+            if LoadArtTile(i, textures[i]) then anyArt = true end
+        end
+        if not anyArt then return false end
+        box._artMeta = { lw = lw, lh = lh, tw = tw, th = th, cols = cols, rows = rows }
+        return true
+    end
+
+    function box:SetZoneArt(uiMapID, floor)
+        local floorKey = floor and floor.key
+        local mapChanged = self.currentUiMapID ~= uiMapID or self._floorKey ~= floorKey
+        self._floorKey = floorKey
         self.currentUiMapID = uiMapID
-        self._worldBounds = GetMapWorldBounds(uiMapID)
+        self._worldBounds = not self._isDungeon and GetMapWorldBounds(uiMapID) or nil
         for _, t in ipairs(self.artTiles) do
             t:Hide()
         end
@@ -2292,45 +2358,27 @@ function Map.CreateMiniMapWidget(parent, width, height)
             self.panX = 0.0
             self.panY = 0.0
         end
-        if not uiMapID or uiMapID <= 0 or not C_Map or not C_Map.GetMapArtLayers or not C_Map.GetMapArtLayerTextures then
-            return false
+        local art = floor and floor.art
+        if art and art.texture and LoadArtTile(1, art.texture, art.texRight, art.texBottom) then
+            self._artMeta = { lw = 1, lh = 1, tw = 1, th = 1, cols = 1, rows = 1 }
+            return true
         end
-        local okL, layers = pcall(C_Map.GetMapArtLayers, uiMapID)
-        if not okL or type(layers) ~= "table" or not layers[1] then
-            return false
-        end
-        local layer = layers[1]
-        local okT, textures = pcall(C_Map.GetMapArtLayerTextures, uiMapID, 1)
-        if not okT or type(textures) ~= "table" or #textures == 0 then
-            return false
-        end
-
-        local lw = layer.layerWidth or 1002
-        local lh = layer.layerHeight or 668
-        local tw = layer.tileWidth or 256
-        local th = layer.tileHeight or 256
-        local cols = math.ceil(lw / tw)
-        local rows = math.ceil(lh / th)
-
-        local tileIdx = 0
-        for r = 1, rows do
-            for c = 1, cols do
-                tileIdx = tileIdx + 1
-                local fileID = textures[tileIdx]
-                if fileID then
-                    local tex = self.artTiles[tileIdx]
-                    if not tex then
-                        tex = artLayer:CreateTexture(nil, "BACKGROUND")
-                        self.artTiles[tileIdx] = tex
-                    end
-                    tex:SetTexture(fileID)
-                    tex:SetAlpha(0.92)
-                    tex:Show()
-                end
+        if uiMapID and uiMapID > 0 and C_Map and C_Map.GetMapArtLayers and C_Map.GetMapArtLayerTextures then
+            local okL, layers = pcall(C_Map.GetMapArtLayers, uiMapID)
+            local okT, textures = pcall(C_Map.GetMapArtLayerTextures, uiMapID, 1)
+            local layer = okL and type(layers) == "table" and layers[1]
+            if layer and okT and type(textures) == "table" and #textures > 0
+                and LoadTiledArt(textures, layer.layerWidth or 1002, layer.layerHeight or 668, layer.tileWidth or 256, layer.tileHeight or 256) then
+                return true
             end
         end
-        self._artMeta = { lw = lw, lh = lh, tw = tw, th = th, cols = cols, rows = rows }
-        return true
+        if art and art.fileIDs then return LoadTiledArt(art.fileIDs, 1002, 668, 256, 256) end
+        if art and type(art.tiles) == "string" then
+            local paths = {}
+            for i = 1, 12 do paths[i] = art.tiles .. i end
+            return LoadTiledArt(paths, 1002, 668, 256, 256)
+        end
+        return false
     end
 
     function box:ClearOverlays()
@@ -2347,12 +2395,17 @@ function Map.CreateMiniMapWidget(parent, width, height)
     end
 
     -- `mobEntries` = array of { mobName, r, g, b, isObject, spawns = {{x,y},...}, waypoints = {{{x,y},...},...} }
-    function box:RenderMap(uiMapID, mobEntries, emptyMessage, label)
+    function box:RenderMap(uiMapID, mobEntries, emptyMessage, label, isDungeon, floor)
         self:ClearOverlays()
         self.currentLabel = label
-        local hasArt = self:SetZoneArt(uiMapID)
+        self._isDungeon = isDungeon
+        local hasArt = self:SetZoneArt(uiMapID, floor)
+        satBtn:SetShown(not isDungeon)
+        zoomOutBtn:ClearAllPoints()
+        zoomOutBtn:SetPoint("RIGHT", isDungeon and focusBtn or satBtn, "LEFT", -2, 0)
 
-        if not uiMapID or uiMapID <= 0 or not mobEntries or #mobEntries == 0 then
+        if (isDungeon and not hasArt) or (not hasArt and (not uiMapID or uiMapID <= 0))
+            or not mobEntries or (#mobEntries == 0 and not isDungeon) then
             self._entries = nil
             self:ResetZoom()
             emptyText:SetText(emptyMessage or "No map coordinates available")
@@ -2380,7 +2433,13 @@ function Map.CreateMiniMapWidget(parent, width, height)
                         SetPinHovered(selfPin, true)
                         GameTooltip:SetOwner(selfPin, "ANCHOR_RIGHT")
                         GameTooltip:AddLine(d.mobName, d.r, d.g, d.b)
-                        GameTooltip:AddLine(string.format("%.1f, %.1f  (Click to pin 3D waypoint)", d.x, d.y), 1, 1, 1)
+                        if d.hint then
+                            GameTooltip:AddLine(d.hint, 1, 0.81, 0.38, true)
+                        elseif d.previewOnly then
+                            GameTooltip:AddLine("Dungeon floor marker", 0.85, 0.9, 1)
+                        else
+                            GameTooltip:AddLine(string.format("%.1f, %.1f  (Click to pin 3D waypoint)", d.x, d.y), 1, 1, 1)
+                        end
                         AppendQuestProgressToTooltip(GameTooltip, d.mobName, d.npcID, d.objectID)
                         GameTooltip:Show()
                     end)
@@ -2390,7 +2449,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
                     end)
                     pin:SetScript("OnClick", function(selfPin)
                         local d = selfPin._data
-                        if not d then return end
+                        if not d or d.previewOnly then return end
                         if activePinnedSpot and Map.IsMobPinned(d.mobName)
                             and activePinnedSpot.uiMapID == d.uiMapID
                             and math.abs(activePinnedSpot.x - d.x) < 0.25
@@ -2412,6 +2471,10 @@ function Map.CreateMiniMapWidget(parent, width, height)
                     y = c.y,
                     r = r, g = g, b = b,
                     isObject = entry.isObject,
+                    npcID = entry.npcID,
+                    objectID = entry.objectID,
+                    previewOnly = entry.previewOnly,
+                    hint = entry.hint,
                 }
                 pin:Show()
             end

@@ -7,6 +7,7 @@ local DEFAULTS = {
     dbVersion = 4,
     watchList = {},       -- ordered array of mob / ground object names
     watchedObjects = {},  -- [lowerName] = true for ground objects (excluded from /tar macro)
+    watchQuests = {},     -- [lowerName][questID] = title of the quest used to add the target
     npcIDs = {},          -- [lowerName] = npcID persistent cache so 3D portraits load instantly after /reload
     favoriteSearches = {}, -- array of { query = string, mode = string }
     savedLists = {},      -- array of { name = string, mobs = { ... } }
@@ -98,6 +99,8 @@ local alertedObjectSpots = {}
 local pendingMacroUpdate = false
 local pendingClickRegUpdate = false
 local scanTicker = nil
+local pendingCallout
+local unreadableCalloutAt
 
 NS.currentNearbyMob = nil   -- mob currently visible alive on a nameplate/target/group target
 NS.lastSpottedMob = nil     -- { name = string, time = number, source = string }
@@ -107,16 +110,37 @@ local function Print(msg)
 end
 NS.Print = Print
 
-local function SafeSendChat(msg, channel)
-    if C_ChatInfo and C_ChatInfo.SendChatMessage then
-        pcall(C_ChatInfo.SendChatMessage, msg, channel)
-    elseif SendChatMessage then
-        pcall(SendChatMessage, msg, channel)
+local function GetGroupChatChannel()
+    if not IsInGroup() then return nil end
+    if LE_PARTY_CATEGORY_INSTANCE and IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then
+        return "INSTANCE_CHAT"
     end
+    return IsInRaid() and "RAID" or "PARTY"
+end
+
+local function IsChatLocked()
+    return C_ChatInfo and C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown()
+end
+
+local function SafeSendChat(msg, channel)
+    if IsChatLocked() then return false end
+    local send = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
+    if not send then return false end
+    local ok, result = pcall(send, msg, channel)
+    return ok and result ~= false
+end
+
+local function OpenCalloutDraft(msg, channel)
+    local open = (ChatFrameUtil and ChatFrameUtil.OpenChat) or ChatFrame_OpenChat
+    local getActive = (ChatFrameUtil and ChatFrameUtil.GetActiveWindow) or ChatEdit_GetActiveWindow
+    if not open or (getActive and getActive()) then return false end
+    local slash = _G["SLASH_" .. channel .. "1"]
+        or (channel == "INSTANCE_CHAT" and "/i" or channel == "RAID" and "/raid" or "/party")
+    return pcall(open, slash .. " " .. msg)
 end
 
 local function SafeSendAddonMsg(payload, channel)
-    if C_ChatInfo and C_ChatInfo.SendAddonMessage then
+    if C_ChatInfo and C_ChatInfo.SendAddonMessage and not IsChatLocked() then
         pcall(C_ChatInfo.SendAddonMessage, ADDON_PREFIX, payload, channel)
     end
 end
@@ -162,6 +186,7 @@ local function InitDB()
     if type(MobSniperDB.npcIDs) ~= "table" then
         MobSniperDB.npcIDs = {}
     end
+    if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
     if MobSniperDB.showBanner == nil then
         MobSniperDB.showBanner = true
     end
@@ -375,8 +400,6 @@ function NS.UpdateSecureButton()
     btn:SetAttribute("useOnKeyDown", false)
     btn:SetAttribute("type1", "macro")
     btn:SetAttribute("macrotext1", macroText)
-    btn:SetAttribute("type2", "macro")
-    btn:SetAttribute("macrotext2", "/ms")
 
     if NS.UpdateButtonVisuals then
         NS.UpdateButtonVisuals()
@@ -517,12 +540,28 @@ function NS.ClearRecentSnipes()
     end
 end
 
-function NS.AddMob(name, silent, isObject)
+local function RememberWatchQuest(lower, quest)
+    local questID = quest and quest.questID
+    if type(questID) ~= "number" or questID <= 0 or type(lower) ~= "string" then return end
+    if not MobSniperDB then return end
+    if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    local sources = MobSniperDB.watchQuests[lower] or {}
+    sources[questID] = quest.questTitle or quest.title or sources[questID] or ("Quest #" .. questID)
+    MobSniperDB.watchQuests[lower] = sources
+end
+
+function NS.GetWatchQuestSources(name)
+    if type(name) ~= "string" or not MobSniperDB or type(MobSniperDB.watchQuests) ~= "table" then return nil end
+    return MobSniperDB.watchQuests[string.lower(name)]
+end
+
+function NS.AddMob(name, silent, isObject, quest)
     if type(name) ~= "string" then return false end
     name = name:match("^%s*(.-)%s*$")
     if name == "" then return false end
 
     local lower = string.lower(name)
+    RememberWatchQuest(lower, quest)
     if watchLookup[lower] then
         if isObject and MobSniperDB.watchedObjects then
             MobSniperDB.watchedObjects[lower] = true
@@ -544,21 +583,24 @@ function NS.AddMob(name, silent, isObject)
     return true
 end
 
-function NS.ToggleMob(name, isObject)
+function NS.ToggleMob(name, isObject, quest)
     if NS.IsWatchedMob(name) then
         NS.RemoveMob(name)
         return false
     else
-        NS.AddMob(name, true, isObject)
+        NS.AddMob(name, true, isObject, quest)
         return true
     end
 end
 
-function NS.AddMobs(mobs, replaceExisting, isObject)
+function NS.AddMobs(mobs, replaceExisting, isObject, quest)
     if type(mobs) ~= "table" or #mobs == 0 then return 0 end
     if replaceExisting then
         wipe(MobSniperDB.watchList)
         wipe(watchLookup)
+        if type(MobSniperDB.watchQuests) == "table" then
+            wipe(MobSniperDB.watchQuests)
+        end
         if type(MobSniperDB.watchedObjects) == "table" then
             wipe(MobSniperDB.watchedObjects)
         end
@@ -568,6 +610,7 @@ function NS.AddMobs(mobs, replaceExisting, isObject)
         if type(name) == "string" then
             name = name:match("^%s*(.-)%s*$")
             local lower = string.lower(name)
+            if name ~= "" then RememberWatchQuest(lower, quest) end
             if name ~= "" and not watchLookup[lower] then
                 if isObject or (NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
                     MobSniperDB.watchedObjects[lower] = true
@@ -595,6 +638,9 @@ function NS.RemoveMob(name)
     if type(MobSniperDB.watchedObjects) == "table" then
         MobSniperDB.watchedObjects[lower] = nil
     end
+    if type(MobSniperDB.watchQuests) == "table" then
+        MobSniperDB.watchQuests[lower] = nil
+    end
     RebuildLookup()
     NotifyWatchListChanged()
 end
@@ -612,6 +658,7 @@ end
 function NS.ClearWatchList()
     wipe(MobSniperDB.watchList)
     wipe(watchLookup)
+    wipe(MobSniperDB.watchQuests)
     if type(MobSniperDB.watchedObjects) == "table" then
         wipe(MobSniperDB.watchedObjects)
     end
@@ -682,9 +729,15 @@ function NS.SaveWatchListPreset(name)
         return false
     end
 
-    local copy = {}
+    local copy, quests = {}, {}
     for _, m in ipairs(MobSniperDB.watchList) do
         copy[#copy + 1] = m
+        local sources = NS.GetWatchQuestSources(m)
+        if sources then
+            local lower = string.lower(m)
+            quests[lower] = {}
+            for id, title in pairs(sources) do quests[lower][id] = title end
+        end
     end
 
     local lower = string.lower(name)
@@ -692,12 +745,13 @@ function NS.SaveWatchListPreset(name)
         if string.lower(preset.name or "") == lower then
             preset.name = name
             preset.mobs = copy
+            preset.quests = quests
             Print("Updated saved list: |cffffd100" .. name .. "|r (" .. #copy .. " mobs)")
             return true
         end
     end
 
-    table.insert(MobSniperDB.savedLists, 1, { name = name, mobs = copy })
+    table.insert(MobSniperDB.savedLists, 1, { name = name, mobs = copy, quests = quests })
     Print("Saved Watch List: |cffffd100" .. name .. "|r (" .. #copy .. " mobs)")
     return true
 end
@@ -706,6 +760,11 @@ function NS.LoadWatchListPreset(idx, append)
     local preset = MobSniperDB.savedLists[idx]
     if not preset or type(preset.mobs) ~= "table" then return end
     local added = NS.AddMobs(preset.mobs, not append)
+    for lower, sources in pairs(preset.quests or {}) do
+        if watchLookup[lower] then
+            for id, title in pairs(sources) do RememberWatchQuest(lower, { questID = id, questTitle = title }) end
+        end
+    end
     if append then
         Print("Added " .. added .. " mob(s) from |cffffd100" .. preset.name .. "|r.")
     else
@@ -806,52 +865,103 @@ local function CheckUnit(unit)
     return name
 end
 
--- Fires ONLY when the player actively clicks the Snipe bar / presses their Snipe keybind to target & ping
-function NS.OnSnipePingClick()
-    if not MobSniperDB or not IsInGroup() then return end
-    if not MobSniperDB.partyBell and not MobSniperDB.partyAnnounce then return end
-    if not SafeUnitExists("target") then return end
-    if MobSniperDB.skipDead and SafeBool(UnitIsDead("target"), true) then return end
-
+local function GetWatchedTargetName()
     local fullName = GetBestUnitName("target")
-    local shortName = SafeString(UnitName("target"))
-    local name
+    local rawName = UnitName("target")
+    local shortName = SafeString(rawName)
     if fullName and NS.IsWatchedMob(fullName) then
-        name = fullName
+        return fullName
     elseif shortName and NS.IsWatchedMob(shortName) then
-        name = fullName or shortName
-    else
+        return fullName or shortName
+    end
+    return nil, IsSecret(rawName)
+end
+
+local function BuildCallout(name)
+    local _, cx, cy
+    if NS.DB and NS.DB.GetPlayerMapCoords then
+        _, cx, cy = NS.DB.GetPlayerMapCoords()
+    end
+    local coordStr = (cx and cy) and string.format(" (%.1f, %.1f)", cx, cy) or ""
+    return string.format("[MobSniper] {rt8} %s%s", tostring(name or ""), coordStr)
+end
+
+-- Runs on the Snipe button or its keybind, never from the passive scanner.
+function NS.OnSnipePingClick()
+    if not MobSniperDB or (not MobSniperDB.partyBell and not MobSniperDB.partyAnnounce) then return end
+    local channel = GetGroupChatChannel()
+    if not channel then return end
+    local exists = SafeBool(UnitExists("target"), nil)
+    if exists == false then return end
+
+    local now = GetTime()
+    local name, restrictedName
+    if exists then name, restrictedName = GetWatchedTargetName() end
+    if not name then
+        if MobSniperDB.partyAnnounce and (exists == nil or restrictedName)
+            and (not unreadableCalloutAt or now - unreadableCalloutAt > ANNOUNCE_COOLDOWN) then
+            unreadableCalloutAt = now
+            Print("The target name is restricted. Use /ms announce <target name> to draft a callout.")
+        end
         return
     end
 
+    local dead = false
+    if MobSniperDB.skipDead then dead = SafeBool(UnitIsDead("target"), nil) end
+    if dead then return end
     local guid = SafeString(UnitGUID("target")) or name
-    local now = GetTime()
-    local channel = IsInRaid() and "RAID" or "PARTY"
 
     -- Ring party/raid members who also have MobSniper (with per-mob cooldown so rapid key taps don't spam)
-    if MobSniperDB.partyBell then
+    if dead == false and MobSniperDB.partyBell and not IsChatLocked() then
         if not syncedGUIDs[guid] or (now - syncedGUIDs[guid]) > ANNOUNCE_COOLDOWN then
             syncedGUIDs[guid] = now
             SafeSendAddonMsg("MARK|" .. name .. "|" .. guid, channel)
         end
     end
 
-    -- Optional party/raid chat callout with subtle [MobSniper] tag + coords
-    if MobSniperDB.partyAnnounce then
-        if not announcedGUIDs[guid] or (now - announcedGUIDs[guid]) > ANNOUNCE_COOLDOWN then
-            announcedGUIDs[guid] = now
-            local cx, cy
-            if NS.DB and NS.DB.GetPlayerMapCoords then
-                local _, gx, gy = NS.DB.GetPlayerMapCoords()
-                cx, cy = gx, gy
-            end
-            if not cx or not cy then
-                cx = NS.lastSpottedMob and NS.lastSpottedMob.x
-                cy = NS.lastSpottedMob and NS.lastSpottedMob.y
-            end
-            local coordStr = (cx and cy) and string.format(" (%.1f, %.1f)", cx, cy) or ""
-            SafeSendChat(string.format("[MobSniper] {rt8} %s%s", name, coordStr), channel)
+    if MobSniperDB.partyAnnounce and (not announcedGUIDs[guid] or now - announcedGUIDs[guid] > ANNOUNCE_COOLDOWN) then
+        announcedGUIDs[guid] = now
+        local msg = BuildCallout(name)
+        if dead == false and SafeSendChat(msg, channel) then
+            pendingCallout = nil
+        elseif not InCombatLockdown() and OpenCalloutDraft(msg, channel) then
+            pendingCallout = nil
+            Print("Callout ready. Press Enter to send.")
+        else
+            pendingCallout = msg
+            Print("Callout ready. Use /ms announce to open the draft.")
         end
+    end
+end
+
+local function DraftGroupCallout(name)
+    local msg = pendingCallout
+    if type(name) == "string" and name ~= "" then
+        msg = BuildCallout(name)
+    elseif not msg and SafeUnitExists("target") then
+        local target = GetWatchedTargetName()
+        if target then msg = BuildCallout(target) end
+    end
+    if not msg then
+        Print("Use /ms announce <target name> to draft a callout.")
+        return
+    end
+
+    -- Wait for the game to close the edit box that submitted /ms announce.
+    local function openDraft()
+        local channel = GetGroupChatChannel()
+        if not channel then
+            Print("Join a group to announce a target.")
+        elseif OpenCalloutDraft(msg, channel) then
+            pendingCallout = nil
+        else
+            Print("Close the current chat draft and try /ms announce again.")
+        end
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0, openDraft)
+    else
+        openDraft()
     end
 end
 
@@ -1054,10 +1164,20 @@ pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_INTERACT_CHANGED")
 pcall(eventFrame.RegisterEvent, eventFrame, "USER_WAYPOINT_UPDATED")
 
 local questSyncTimer = nil
+function NS.OnSpawnNameIndexReady()
+    if not MobSniperDB or #NS.GetWatchList() == 0 then return end
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+    if NS.RefreshSideMap then NS.RefreshSideMap() end
+    if NS.Map and NS.Map.RefreshPins then
+        if C_Timer and C_Timer.After then C_Timer.After(0, NS.Map.RefreshPins) else NS.Map.RefreshPins() end
+    end
+end
+
 local function BroadcastQuestProgress()
     questSyncTimer = nil
-    if not (IsInGroup and IsInGroup()) or not NS.DB or not NS.DB.GetLocalQuestProgressForSync then return end
-    local channel = (IsInRaid and IsInRaid()) and "RAID" or "PARTY"
+    local channel = GetGroupChatChannel()
+    if not channel or IsChatLocked() or not NS.DB or not NS.DB.GetLocalQuestProgressForSync then return end
     local rows = NS.DB.GetLocalQuestProgressForSync()
     for i = 1, math.min(#rows, 25) do
         local r = rows[i]
@@ -1150,8 +1270,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
             local function WarmAfterLogin(attempt)
                 local ready = NS.DB and NS.DB.HasQuestie and NS.DB.HasQuestie()
                 if ready then
-                    if NS.DB.WarmWatchListNPCIDs and MobSniperDB then
-                        NS.DB.WarmWatchListNPCIDs(MobSniperDB.watchList)
+                    if #NS.GetWatchList() > 0 and NS.DB and NS.DB.WarmSpawnNameIndexes then
+                        NS.DB.WarmSpawnNameIndexes()
                     end
                     if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
                     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
@@ -1207,12 +1327,15 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
             NS.RefreshSideMap()
         end
     elseif event == "GROUP_ROSTER_UPDATE" then
-        if IsInGroup and IsInGroup() then
-            local channel = (IsInRaid and IsInRaid()) and "RAID" or "PARTY"
+        local channel = GetGroupChatChannel()
+        if channel then
             SafeSendAddonMsg("QREQ", channel)
             ScheduleQuestProgressSync(1.2)
-        elseif NS.DB and NS.DB.ClearTeammateQuestProgress then
-            NS.DB.ClearTeammateQuestProgress()
+        else
+            pendingCallout = nil
+            if NS.DB and NS.DB.ClearTeammateQuestProgress then
+                NS.DB.ClearTeammateQuestProgress()
+            end
         end
     elseif event == "QUEST_LOG_UPDATE" then
         if NS.DB and NS.DB.InvalidateActiveQuestCache then
@@ -1245,6 +1368,10 @@ SlashCmdList["MOBSNIPER"] = function(msg)
         if NS.ToggleMainFrame then NS.ToggleMainFrame() end
     elseif cmd == "add" and rest ~= "" then
         NS.AddMob(rest)
+    elseif cmd == "target" and rest == "" then
+        if NS.OpenTargetActions then NS.OpenTargetActions() end
+    elseif cmd == "announce" then
+        DraftGroupCallout(rest)
     elseif cmd == "clear" then
         NS.ClearWatchList()
     elseif cmd == "show" then

@@ -19,14 +19,18 @@ local questAreaByID = {}       -- [questID] = quest group name
 local questAreaByZone = {}     -- [zoneOrSort] = quest group name
 local itemNameCache = {}       -- [itemID]  = name or false
 local itemLowerCache = {}      -- [itemID]  = lowerName
-local npcNameCache = {}        -- [npcID]   = name or false
-local npcLowerCache = {}       -- [npcID]   = lowerName
-local objectNameCache = {}     -- [objID]   = name or false
-local objectLowerCache = {}    -- [objID]   = lowerName
 local objectOwnerCache = {}    -- [objectID] = { mobName, ... }
 local mobSpawnCache = {}       -- [lowerMobName] = spawnData
 local objectSpawnCache = {}    -- [lowerObjName] = spawnData
 local zoneNPCsCache = nil      -- [zoneID] = { npcID, ... }
+local npcIndex = {
+    pointers = "NPCPointers", query = "QueryNPCSingle", names = {}, lowerNames = {}, idsByName = {},
+    primaryIDs = mobIDByName, spawns = mobSpawnCache,
+}
+local objectIndex = {
+    pointers = "ObjectPointers", query = "QueryObjectSingle", names = {}, lowerNames = {}, idsByName = {},
+    primaryIDs = objectIDByName, spawns = objectSpawnCache,
+}
 
 local function GetTimeMs()
     if debugprofilestop then
@@ -63,6 +67,55 @@ local function SafeQuery(fn, ...)
         return res
     end
     return nil
+end
+
+local function GetEntityName(qdb, index, id)
+    local name = index.names[id]
+    if name ~= nil then return name, index.lowerNames[id] end
+    name = SafeQuery(qdb[index.query], id, "name")
+    if type(name) ~= "string" or name == "" then
+        index.names[id] = false
+        return false
+    end
+
+    local lower = string.lower(name)
+    index.names[id], index.lowerNames[id] = name, lower
+    local ids = index.idsByName[lower]
+    if not ids then
+        ids = {}
+        index.idsByName[lower] = ids
+    end
+    ids[#ids + 1] = id
+    index.primaryIDs[lower] = index.primaryIDs[lower] or id
+    -- A new same-name entry can add spawn points to the combined preview.
+    index.spawns[lower] = nil
+    return name, lower
+end
+
+local function StartNameIndex(qdb, index)
+    local pointers = qdb[index.pointers]
+    if type(pointers) ~= "table" or not qdb[index.query] or index.source == pointers then return end
+    index.source = pointers
+    local iterate, state, cursor = pairs(pointers)
+    local after = C_Timer and C_Timer.After
+    local function BuildBatch(limit)
+        if index.source ~= pointers then return end
+        local deadline = GetTimeMs() + 3
+        for _ = 1, limit do
+            cursor = iterate(state, cursor)
+            if cursor == nil then
+                if after and NS.OnSpawnNameIndexReady then after(0, NS.OnSpawnNameIndexReady) end
+                return
+            end
+            GetEntityName(qdb, index, cursor)
+            if after and GetTimeMs() >= deadline then break end
+        end
+        if after then
+            after(0, function() BuildBatch(200) end)
+        end
+    end
+    -- Give small providers an immediate result, then share one cursor across all name lookups.
+    BuildBatch(after and 32 or math.huge)
 end
 
 -- Verified numeric FileDataIDs (reliable on WoW: Forever 1.60.x modern client)
@@ -125,42 +178,11 @@ end
 function DB.GetObjectIDByName(objName)
     if type(objName) ~= "string" or objName == "" then return nil end
     local lower = string.lower(objName)
-    if objectIDByName[lower] then
-        return objectIDByName[lower]
+    if not objectIDByName[lower] then
+        local qdb = GetQuestieDB()
+        if qdb then StartNameIndex(qdb, objectIndex) end
     end
-    local qdb = GetQuestieDB()
-    if qdb and type(qdb.ObjectPointers) == "table" and qdb.QueryObjectSingle then
-        local startMs = GetTimeMs()
-        local checked = 0
-        for objID in pairs(qdb.ObjectPointers) do
-            local lowerName = objectLowerCache[objID]
-            if lowerName == nil then
-                local cached = objectNameCache[objID]
-                if cached == nil then
-                    local name = SafeQuery(qdb.QueryObjectSingle, objID, "name")
-                    if type(name) == "string" and name ~= "" then
-                        objectNameCache[objID] = name
-                        lowerName = string.lower(name)
-                        objectLowerCache[objID] = lowerName
-                        if not objectIDByName[lowerName] then
-                            objectIDByName[lowerName] = objID
-                        end
-                    else
-                        objectNameCache[objID] = false
-                    end
-                end
-            end
-            if lowerName == lower then
-                objectIDByName[lower] = objID
-                return objID
-            end
-            checked = checked + 1
-            if checked % 250 == 0 and (GetTimeMs() - startMs) >= 8 then
-                break
-            end
-        end
-    end
-    return nil
+    return objectIDByName[lower]
 end
 
 function DB.GetMobRankTag(mobName)
@@ -209,44 +231,9 @@ function DB.GetMobNPCID(mobName)
             end
         end
     end
-    -- Lazy lookup in QuestieDB if not cached yet (time-bounded to never stall a frame)
     local qdb = GetQuestieDB()
-    if qdb and type(qdb.NPCPointers) == "table" then
-        local startMs = GetTimeMs()
-        local checked = 0
-        for npcID in pairs(qdb.NPCPointers) do
-            local lowerName = npcLowerCache[npcID]
-            if lowerName == nil then
-                local cached = npcNameCache[npcID]
-                if cached == nil then
-                    local name = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-                    if type(name) == "string" then
-                        npcNameCache[npcID] = name
-                        lowerName = string.lower(name)
-                        npcLowerCache[npcID] = lowerName
-                        if not mobIDByName[lowerName] then
-                            mobIDByName[lowerName] = npcID
-                        end
-                    else
-                        npcNameCache[npcID] = false
-                    end
-                end
-            end
-            if lowerName == lower then
-                PersistMobNPCID(lower, npcID)
-                if mobRankByName[lower] == nil then
-                    local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank")
-                    if type(rank) == "number" then mobRankByName[lower] = rank end
-                end
-                return npcID
-            end
-            checked = checked + 1
-            if checked % 200 == 0 and (GetTimeMs() - startMs) >= 8 then
-                break
-            end
-        end
-    end
-    return nil
+    if qdb then StartNameIndex(qdb, npcIndex) end
+    return mobIDByName[lower]
 end
 
 local function GetZoneDB()
@@ -300,6 +287,25 @@ function DB.GetZoneName(uiMapID, areaID)
     return "Unknown Zone"
 end
 
+function DB.GetDungeonArea(areaID)
+    if type(areaID) ~= "number" or areaID <= 0 then return nil end
+    local zoneDB = GetZoneDB()
+    if not zoneDB then return nil end
+    local name = SafeQuery(zoneDB.GetLocalizedDungeonName, zoneDB, areaID)
+    if not name and not SafeQuery(zoneDB.IsDungeonZone, areaID) then return nil end
+    local parent = SafeQuery(zoneDB.GetParentZoneId, zoneDB, areaID)
+    local dungeons = SafeQuery(zoneDB.GetDungeons, zoneDB)
+    local id = dungeons and parent and dungeons[parent] and parent or areaID
+    local record = dungeons and dungeons[id]
+    return {
+        areaID = id,
+        name = name or DB.GetZoneName(DB.AreaIdToUiMapId(id), id),
+        journalName = record and record[1],
+        entrances = SafeQuery(zoneDB.GetDungeonLocation, zoneDB, areaID),
+        uiMapID = DB.AreaIdToUiMapId(id),
+    }
+end
+
 local function GetQuestAreaName(qdb, questID)
     if not qdb or not questID then return OTHER_QUESTS end
     if questAreaByID[questID] then return questAreaByID[questID] end
@@ -333,7 +339,7 @@ function DB.GetPlayerMapCoords()
         return nil, nil, nil
     end
     local okM, uiMapID = pcall(C_Map.GetBestMapForUnit, "player")
-    if not okM or type(uiMapID) ~= "number" or uiMapID <= 0 then
+    if not okM or (issecretvalue and issecretvalue(uiMapID)) or type(uiMapID) ~= "number" or uiMapID <= 0 then
         return nil, nil, nil
     end
     local okP, pos = pcall(C_Map.GetPlayerMapPosition, uiMapID, "player")
@@ -350,36 +356,22 @@ function DB.GetPlayerMapCoords()
     return uiMapID, px * 100, py * 100
 end
 
-local function CollectNPCIDsByName(qdb, lowerName, primaryID)
-    local ids = {}
-    local seen = {}
-    if type(primaryID) == "number" and primaryID > 0 then
-        ids[#ids + 1] = primaryID
-        seen[primaryID] = true
-    end
-    -- Include any already-cached duplicate-named NPC IDs, or scan briefly if primaryID is missing
-    if type(qdb.NPCPointers) == "table" then
-        if #ids == 0 then
-            local resolved = DB.GetMobNPCID(lowerName)
-            if resolved and not seen[resolved] then
-                ids[#ids + 1] = resolved
-                seen[resolved] = true
-            end
-        end
-        for npcID, cachedLower in pairs(npcLowerCache) do
-            if cachedLower == lowerName and not seen[npcID] then
-                ids[#ids + 1] = npcID
-                seen[npcID] = true
-            end
+local function CollectEntityIDs(index, lower, primaryID, exact)
+    local ids = primaryID and { primaryID } or {}
+    if not exact then
+        for _, id in ipairs(index.idsByName[lower] or {}) do
+            if id ~= primaryID then ids[#ids + 1] = id end
         end
     end
     return ids
 end
 
-function DB.GetMobSpawnData(mobName, npcID)
+function DB.GetMobSpawnData(mobName, npcID, exact)
     if type(mobName) ~= "string" or mobName == "" then return nil end
+    if type(npcID) ~= "number" or npcID <= 0 then npcID = nil end
     local lower = string.lower(mobName)
-    local cached = mobSpawnCache[lower]
+    local cacheKey = exact and npcID or lower
+    local cached = mobSpawnCache[cacheKey]
     if cached ~= nil then
         return cached or nil
     end
@@ -388,7 +380,7 @@ function DB.GetMobSpawnData(mobName, npcID)
     if not qdb then return nil end
 
     local resolvedID = npcID or DB.GetMobNPCID(mobName)
-    local npcIDs = CollectNPCIDsByName(qdb, lower, resolvedID)
+    local npcIDs = CollectEntityIDs(npcIndex, lower, resolvedID, exact)
     if #npcIDs == 0 then
         return nil
     end
@@ -407,6 +399,10 @@ function DB.GetMobSpawnData(mobName, npcID)
         end
 
         local spawns = SafeQuery(qdb.QueryNPCSingle, id, "spawns")
+        if type(spawns) ~= "table" or not next(spawns) then
+            local areaID = SafeQuery(qdb.QueryNPCSingle, id, "zoneID")
+            if DB.GetDungeonArea(areaID) then spawns = { [areaID] = {} } end
+        end
         if type(spawns) == "table" then
             for areaID, pts in pairs(spawns) do
                 if type(areaID) == "number" and areaID > 0 and type(pts) == "table" then
@@ -512,14 +508,19 @@ function DB.GetMobSpawnData(mobName, npcID)
         totalSpawns = totalSpawns,
         zones = zoneList,
     }
-    mobSpawnCache[lower] = data
+    if not exact and bestRank >= 0 then
+        PersistMobNPCID(lower, bestID)
+        mobRankByName[lower] = bestRank
+    end
+    mobSpawnCache[cacheKey] = data
     return data
 end
 
-function DB.GetObjectSpawnData(objName, objectID)
+function DB.GetObjectSpawnData(objName, objectID, exact)
     if type(objName) ~= "string" or objName == "" then return nil end
     local lower = string.lower(objName)
-    local cached = objectSpawnCache[lower]
+    local cacheKey = exact and objectID or lower
+    local cached = objectSpawnCache[cacheKey]
     if cached ~= nil then
         return cached or nil
     end
@@ -527,27 +528,9 @@ function DB.GetObjectSpawnData(objName, objectID)
     local qdb = GetQuestieDB()
     if not qdb or not qdb.QueryObjectSingle then return nil end
 
-    local ids = {}
-    local seenID = {}
-    if type(objectID) == "number" and objectID > 0 then
-        ids[#ids + 1] = objectID
-        seenID[objectID] = true
-        objectIDByName[lower] = objectIDByName[lower] or objectID
-    end
-    if #ids == 0 then
-        local resolved = DB.GetObjectIDByName(objName)
-        if resolved and not seenID[resolved] then
-            ids[#ids + 1] = resolved
-            seenID[resolved] = true
-        end
-    end
-    -- Include all cached duplicate-named object IDs (e.g. multiple Solid Chest / Rich Thorium Vein IDs)
-    for objID, cachedLower in pairs(objectLowerCache) do
-        if cachedLower == lower and not seenID[objID] then
-            ids[#ids + 1] = objID
-            seenID[objID] = true
-        end
-    end
+    local resolvedID = type(objectID) == "number" and objectID > 0 and objectID or DB.GetObjectIDByName(objName)
+    if resolvedID then objectIDByName[lower] = objectIDByName[lower] or resolvedID end
+    local ids = CollectEntityIDs(objectIndex, lower, resolvedID, exact)
     if #ids == 0 then
         return nil
     end
@@ -558,6 +541,10 @@ function DB.GetObjectSpawnData(objName, objectID)
 
     for _, id in ipairs(ids) do
         local spawns = SafeQuery(qdb.QueryObjectSingle, id, "spawns")
+        if type(spawns) ~= "table" or not next(spawns) then
+            local areaID = SafeQuery(qdb.QueryObjectSingle, id, "zoneID")
+            if DB.GetDungeonArea(areaID) then spawns = { [areaID] = {} } end
+        end
         if type(spawns) == "table" then
             for areaID, pts in pairs(spawns) do
                 if type(areaID) == "number" and areaID > 0 and type(pts) == "table" then
@@ -622,16 +609,17 @@ function DB.GetObjectSpawnData(objName, objectID)
         totalSpawns = totalSpawns,
         zones = zoneList,
     }
-    objectSpawnCache[lower] = data
+    objectSpawnCache[cacheKey] = data
     return data
 end
 
 -- Unified spawn lookup: resolves NPC spawns first, falling back to Ground Object spawns
-function DB.GetSpawnData(name, npcID, objectID)
+function DB.GetSpawnData(name, npcID, objectID, exact)
     if type(name) ~= "string" or name == "" then return nil end
     if objectID and objectID > 0 then
-        return DB.GetObjectSpawnData(name, objectID)
+        return DB.GetObjectSpawnData(name, objectID, exact)
     end
+    if exact and npcID then return DB.GetMobSpawnData(name, npcID, true) end
     local lower = string.lower(name)
     if objectIDByName[lower] and not mobIDByName[lower] then
         local od = DB.GetObjectSpawnData(name, objectIDByName[lower])
@@ -740,59 +728,11 @@ function DB.FindNearestSpawn(spawnData, playerUiMapID, playerX, playerY)
     return nil
 end
 
-function DB.WarmWatchListNPCIDs(watchList)
-    if type(watchList) ~= "table" or #watchList == 0 then return end
+function DB.WarmSpawnNameIndexes()
     local qdb = GetQuestieDB()
-    if not qdb or type(qdb.NPCPointers) ~= "table" then return end
-
-    local needed = {}
-    local remaining = 0
-    for _, name in ipairs(watchList) do
-        if type(name) == "string" and name ~= "" then
-            local lower = string.lower(name)
-            if not mobIDByName[lower] and not (objectIDByName[lower] and not mobIDByName[lower]) then
-                needed[lower] = true
-                remaining = remaining + 1
-            end
-        end
-    end
-    if remaining == 0 then return end
-
-    -- Single fast pass over NPCPointers to resolve every watched mob's npcID + rank
-    for npcID in pairs(qdb.NPCPointers) do
-        local lowerName = npcLowerCache[npcID]
-        if lowerName == nil then
-            local cached = npcNameCache[npcID]
-            if cached == nil then
-                local nName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-                if type(nName) == "string" and nName ~= "" then
-                    npcNameCache[npcID] = nName
-                    lowerName = string.lower(nName)
-                    npcLowerCache[npcID] = lowerName
-                    if not mobIDByName[lowerName] then
-                        mobIDByName[lowerName] = npcID
-                    end
-                else
-                    npcNameCache[npcID] = false
-                end
-            end
-        end
-        if lowerName and needed[lowerName] then
-            local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank") or 0
-            local prevRank = mobRankByName[lowerName]
-            if not mobIDByName[lowerName] or prevRank == nil or rank > prevRank then
-                PersistMobNPCID(lowerName, npcID)
-                mobRankByName[lowerName] = rank
-            elseif mobIDByName[lowerName] then
-                PersistMobNPCID(lowerName, mobIDByName[lowerName])
-            end
-            needed[lowerName] = nil
-            remaining = remaining - 1
-            if remaining <= 0 then
-                return
-            end
-        end
-    end
+    if not qdb then return end
+    StartNameIndex(qdb, npcIndex)
+    StartNameIndex(qdb, objectIndex)
 end
 
 function DB.HasQuestie()
@@ -808,12 +748,8 @@ local function AddUnique(list, seen, value)
 end
 
 local function RecordNPCName(qdb, npcID, list, seen)
-    local npcName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-    if type(npcName) == "string" and npcName ~= "" then
-        local lower = string.lower(npcName)
-        if not mobIDByName[lower] then
-            mobIDByName[lower] = npcID
-        end
+    local npcName, lower = GetEntityName(qdb, npcIndex, npcID)
+    if npcName then
         if mobRankByName[lower] == nil then
             local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank")
             if type(rank) == "number" then
@@ -821,17 +757,19 @@ local function RecordNPCName(qdb, npcID, list, seen)
             end
         end
         AddUnique(list, seen, npcName)
+        return npcName
     end
 end
 
-local function CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, depth, outObjects, seenObjects)
+local function CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, depth, outObjects, seenObjects, npcSources)
     if not itemID or visitedItems[itemID] or depth > 4 then return end
     visitedItems[itemID] = true
 
     local npcDrops = SafeQuery(qdb.QueryItemSingle, itemID, "npcDrops")
     if type(npcDrops) == "table" then
         for _, npcID in ipairs(npcDrops) do
-            RecordNPCName(qdb, npcID, mobs, seen)
+            local name = RecordNPCName(qdb, npcID, mobs, seen)
+            if npcSources and name then npcSources[npcID] = name end
         end
     end
 
@@ -851,7 +789,7 @@ local function CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, depth, out
     local itemDrops = SafeQuery(qdb.QueryItemSingle, itemID, "itemDrops")
     if type(itemDrops) == "table" then
         for _, containerItemID in ipairs(itemDrops) do
-            CollectItemNPCs(qdb, containerItemID, mobs, seen, visitedItems, depth + 1, outObjects, seenObjects)
+            CollectItemNPCs(qdb, containerItemID, mobs, seen, visitedItems, depth + 1, outObjects, seenObjects, npcSources)
         end
     end
 end
@@ -888,26 +826,7 @@ local function EnsureZoneNPCsIndex(qdb)
 end
 
 local function GetCachedNPCLower(qdb, npcID)
-    local lowerName = npcLowerCache[npcID]
-    if lowerName ~= nil then
-        return lowerName
-    end
-    local cachedName = npcNameCache[npcID]
-    if cachedName == false then
-        return nil
-    end
-    local nName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-    if type(nName) == "string" and nName ~= "" then
-        npcNameCache[npcID] = nName
-        lowerName = string.lower(nName)
-        npcLowerCache[npcID] = lowerName
-        if not mobIDByName[lowerName] then
-            mobIDByName[lowerName] = npcID
-        end
-        return lowerName
-    end
-    npcNameCache[npcID] = false
-    return nil
+    return select(2, GetEntityName(qdb, npcIndex, npcID))
 end
 
 local function IsWordMatchInText(haystackLower, needleLower)
@@ -1187,13 +1106,14 @@ local function ResolveObjectOwnerMobs(qdb, objectID, contextText, mobs, seen, fa
     end
 end
 
-function DB.GetMobsForItemID(itemID, fallbackZoneID)
+function DB.GetMobsForItemID(itemID, fallbackZoneID, includeSources)
     local qdb = GetQuestieDB()
-    if not qdb or not itemID then return {}, false end
+    if not qdb or not itemID then return {}, false, {} end
 
     local mobs, seen, visitedItems = {}, {}, {}
     local candidateObjects, seenObjects = {}, {}
-    CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, 0, candidateObjects, seenObjects)
+    local npcSources = includeSources and {} or nil
+    CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, 0, candidateObjects, seenObjects, npcSources)
 
     -- Boss-spawned / mob-guarded object drops (including containers inside objects)
     if #mobs == 0 and #candidateObjects > 0 then
@@ -1206,12 +1126,29 @@ function DB.GetMobsForItemID(itemID, fallbackZoneID)
         end
     end
 
+    local sources = {}
+    if includeSources then
+        for _, id in ipairs(candidateObjects) do
+            local name = GetEntityName(qdb, objectIndex, id)
+            if name then
+                AddUnique(mobs, seen, name)
+                sources[#sources + 1] = { name = name, objectID = id }
+            end
+        end
+        if #mobs == 0 then
+            local journal = _G.ForeverDungeonJournal_NS
+            local drop = SafeQuery(journal and journal.BossDropSource, itemID)
+            if type(drop) == "table" then AddUnique(mobs, seen, drop.bossName) end
+        end
+    end
+
     local isVendorOnly = false
     if #mobs == 0 then
         local vendors = SafeQuery(qdb.QueryItemSingle, itemID, "vendors")
         if type(vendors) == "table" then
             for _, npcID in ipairs(vendors) do
-                RecordNPCName(qdb, npcID, mobs, seen)
+                local name = RecordNPCName(qdb, npcID, mobs, seen)
+                if npcSources and name then npcSources[npcID] = name end
             end
             if #mobs > 0 then
                 isVendorOnly = true
@@ -1219,8 +1156,19 @@ function DB.GetMobsForItemID(itemID, fallbackZoneID)
         end
     end
 
+    if npcSources then
+        local covered = {}
+        for id, name in pairs(npcSources) do
+            covered[name] = true
+            sources[#sources + 1] = { name = name, npcID = id }
+        end
+        for _, source in ipairs(sources) do covered[source.name] = true end
+        for _, name in ipairs(mobs) do
+            if not covered[name] then sources[#sources + 1] = { name = name } end
+        end
+    end
     table.sort(mobs)
-    return mobs, isVendorOnly
+    return mobs, isVendorOnly, sources
 end
 
 local function ExtractObjectiveSubject(desc)
@@ -1551,22 +1499,8 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
         local objNames, objSeen = {}, {}
         local function addObjectID(objID)
             if not objID then return end
-            local oName = objectNameCache[objID]
-            if oName == nil then
-                oName = SafeQuery(qdb.QueryObjectSingle, objID, "name")
-                if type(oName) == "string" and oName ~= "" then
-                    objectNameCache[objID] = oName
-                    local ol = string.lower(oName)
-                    objectLowerCache[objID] = ol
-                    if not objectIDByName[ol] then
-                        objectIDByName[ol] = objID
-                    end
-                else
-                    objectNameCache[objID] = false
-                    oName = false
-                end
-            end
-            if type(oName) == "string" and oName ~= "" then
+            local oName = GetEntityName(qdb, objectIndex, objID)
+            if oName then
                 if not (completionFilter and completionFilter.IsFinished(oName, nil)) then
                     AddUnique(objNames, objSeen, oName)
                 end
@@ -1708,6 +1642,7 @@ local function IterateQuestLog()
                     level = info.level or 0,
                     questID = info.questID,
                     area = area,
+                    complete = (info.questID and SafeQuery(C_QuestLog.ReadyForTurnIn, info.questID)) == true,
                     objectives = objs,
                 }
             end
@@ -1715,7 +1650,7 @@ local function IterateQuestLog()
     elseif GetNumQuestLogEntries and GetQuestLogTitle then
         local numEntries = GetNumQuestLogEntries() or 0
         for i = 1, numEntries do
-            local title, level, _, isHeader, _, _, _, questID = GetQuestLogTitle(i)
+            local title, level, _, isHeader, _, isComplete, _, questID = GetQuestLogTitle(i)
             if isHeader then
                 area = title
             elseif title then
@@ -1736,6 +1671,7 @@ local function IterateQuestLog()
                     level = level or 0,
                     questID = questID,
                     area = area,
+                    complete = isComplete == 1 or isComplete == true,
                     objectives = objs,
                 }
             end
@@ -1819,6 +1755,7 @@ function DB.GetActiveQuests(filterLower)
                 kind = "ACTIVE",
                 tag = "Quest Log",
                 title = string.format("[%d] %s", q.level or 0, q.title),
+                questTitle = q.title,
                 subtitle = subtitle,
                 mobs = mobs,
                 questID = q.questID,
@@ -2098,7 +2035,7 @@ local function GetQuestTargetsMeta(questID)
     return meta
 end
 
-function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
+function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID, sources)
     if type(targetName) ~= "string" or targetName == "" then return {} end
     local lower = string.lower(targetName)
 
@@ -2131,7 +2068,7 @@ function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
     local matchedQuestIDs = {}
 
     for _, q in ipairs(activeQuestLogCache) do
-        local matched = false
+        local matched = sources and q.questID and sources[q.questID] ~= nil or false
         local meta = (q.questID and q.questID > 0) and GetQuestTargetsMeta(q.questID) or nil
         if meta and meta.allTargets[lower] then
             matched = true
@@ -2281,7 +2218,8 @@ function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
                 questID = q.questID,
                 title = q.title,
                 level = q.level or 0,
-                allFinished = allDone,
+                allFinished = q.complete or allDone,
+                status = (q.complete or allDone) and "Ready to turn in" or "In progress",
                 objectives = chosen,
                 teammates = teammates,
             }
@@ -2398,6 +2336,19 @@ function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
         end
     end
 
+    if sources then
+        for id, title in pairs(sources) do
+            if not matchedQuestIDs[id] then
+                local completed = SafeQuery(C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted or IsQuestFlaggedCompleted, id)
+                local nativeTitle = SafeQuery(C_QuestLog and C_QuestLog.GetTitleForQuestID, id)
+                matches[#matches + 1] = {
+                    questID = id,
+                    title = nativeTitle and nativeTitle ~= "" and nativeTitle or title,
+                    status = completed == true and "Turned in" or "Not in quest log",
+                }
+            end
+        end
+    end
     return matches
 end
 
@@ -2496,6 +2447,7 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, ste
                         kind = "QUEST",
                         tag = "Quest",
                         title = string.format("[%d] %s", level, name),
+                        questTitle = name,
                         subtitle = subtitle,
                         mobs = mobs,
                         questID = questID,
@@ -2544,71 +2496,48 @@ local function SearchQuestieItems(queryLower, results, limit, stepFn)
 
         if name and lowerName then
             local tier = GetMatchTier(lowerName, queryLower)
-            if tier then
-                local existing = seenItemRows[lowerName]
-                if existing then
-                    -- Merge mobs from duplicate-named item IDs so none are missed (prefer real drops over vendors)
-                    local mobs, isVendorOnly = DB.GetMobsForItemID(itemID)
-                    if #mobs > 0 then
-                        local changed = false
-                        if existing._vendorOnly and not isVendorOnly then
-                            existing._vendorOnly = false
-                            existing.tag = "Drop"
-                            existing.mobs = {}
-                            for _, m in ipairs(mobs) do
-                                existing.mobs[#existing.mobs + 1] = m
-                            end
-                            changed = true
-                        elseif not (not existing._vendorOnly and isVendorOnly) then
-                            local seen = {}
-                            for _, m in ipairs(existing.mobs) do seen[m] = true end
-                            for _, m in ipairs(mobs) do
-                                if not seen[m] then
-                                    seen[m] = true
-                                    existing.mobs[#existing.mobs + 1] = m
-                                    changed = true
-                                end
-                            end
-                        end
-                        if changed then
-                            table.sort(existing.mobs)
-                            local prefix = existing._vendorOnly and "Sold by: " or "Drops from: "
-                            if #existing.mobs <= 4 then
-                                existing.subtitle = prefix .. table.concat(existing.mobs, ", ")
-                            else
-                                existing.subtitle = prefix .. table.concat({ existing.mobs[1], existing.mobs[2], existing.mobs[3] }, ", ") .. " (+" .. (#existing.mobs - 3) .. " more)"
-                            end
-                        end
-                    end
-                elseif tier == 1 or (tier == 2 and #buckets[2] < limit) or (tier == 3 and #buckets[3] < limit) then
-                    local mobs, isVendorOnly = DB.GetMobsForItemID(itemID)
-                    if #mobs > 0 then
-                        local prefix = isVendorOnly and "Sold by: " or "Drops from: "
-                        local subtitle
-                        if #mobs <= 4 then
-                            subtitle = prefix .. table.concat(mobs, ", ")
-                        else
-                            subtitle = prefix .. table.concat({ mobs[1], mobs[2], mobs[3] }, ", ") .. " (+" .. (#mobs - 3) .. " more)"
-                        end
-
-                        local row = {
-                            kind = "ITEM",
-                            tag = isVendorOnly and "Vendor" or "Drop",
-                            title = name,
-                            subtitle = subtitle,
-                            mobs = mobs,
-                            itemID = itemID,
-                            icon = DB.GetItemIcon(itemID),
-                            _vendorOnly = isVendorOnly,
-                        }
+            local row = seenItemRows[lowerName]
+            if tier and (row or tier == 1 or #buckets[tier] < limit) then
+                local names, vendorOnly, sources = DB.GetMobsForItemID(itemID, nil, true)
+                if #names > 0 then
+                    if not row then
+                        row = { kind = "ITEM", title = name, itemID = itemID, icon = DB.GetItemIcon(itemID), _vendorOnly = vendorOnly }
                         seenItemRows[lowerName] = row
                         buckets[tier][#buckets[tier] + 1] = row
+                    end
+                    if not row.mobs or (row._vendorOnly and not vendorOnly) then
+                        row.mobs, row.sources, row._seenNames, row._seenSources = {}, {}, {}, {}
+                        row._vendorOnly = vendorOnly
+                    end
+                    if row._vendorOnly == vendorOnly then
+                        for _, sourceName in ipairs(names) do AddUnique(row.mobs, row._seenNames, sourceName) end
+                        for _, source in ipairs(sources) do
+                            local key = source.objectID and ("o:" .. source.objectID)
+                                or source.npcID and ("n:" .. source.npcID) or ("name:" .. source.name)
+                            if not row._seenSources[key] then
+                                row._seenSources[key] = true
+                                row.sources[#row.sources + 1] = source
+                            end
+                        end
                     end
                 end
             end
         end
     end
 
+    for _, row in pairs(seenItemRows) do
+        table.sort(row.mobs)
+        table.sort(row.sources, function(a, b)
+            if a.name ~= b.name then return a.name < b.name end
+            if (a.objectID ~= nil) ~= (b.objectID ~= nil) then return a.objectID == nil end
+            return (a.npcID or a.objectID or 0) < (b.npcID or b.objectID or 0)
+        end)
+        row.tag = row._vendorOnly and "Vendor" or "Drop"
+        local prefix = row._vendorOnly and "Sold by: " or "Drops from: "
+        row.subtitle = prefix .. (#row.mobs <= 4 and table.concat(row.mobs, ", ")
+            or (table.concat(row.mobs, ", ", 1, 3) .. " (+" .. (#row.mobs - 3) .. " more)"))
+        row._seenNames, row._seenSources = nil, nil
+    end
     AppendPrioritized(results, buckets, limit)
 end
 
@@ -2625,21 +2554,7 @@ local function SearchQuestieMobs(queryLower, results, limit, stepFn)
             if stepFn() == false then break end
         end
 
-        local name = npcNameCache[npcID]
-        local lowerName = npcLowerCache[npcID]
-        if name == nil then
-            local nName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
-            if type(nName) == "string" then
-                name = nName
-                lowerName = string.lower(nName)
-                npcNameCache[npcID] = name
-                npcLowerCache[npcID] = lowerName
-            else
-                npcNameCache[npcID] = false
-                name = false
-            end
-        end
-
+        local name, lowerName = GetEntityName(qdb, npcIndex, npcID)
         if name and lowerName then
             local tier = GetMatchTier(lowerName, queryLower)
             local existing = tier and seenRows[lowerName]
@@ -2724,29 +2639,12 @@ local function SearchQuestieObjects(queryLower, results, limit, stepFn)
             if stepFn() == false then break end
         end
 
-        local name = objectNameCache[objID]
-        local lowerName = objectLowerCache[objID]
-        if name == nil then
-            local oName = SafeQuery(qdb.QueryObjectSingle, objID, "name")
-            if type(oName) == "string" and oName ~= "" then
-                name = oName
-                lowerName = string.lower(oName)
-                objectNameCache[objID] = name
-                objectLowerCache[objID] = lowerName
-                if not objectIDByName[lowerName] then
-                    objectIDByName[lowerName] = objID
-                end
-            else
-                objectNameCache[objID] = false
-                name = false
-            end
-        end
-
+        local name, lowerName = GetEntityName(qdb, objectIndex, objID)
         if name and lowerName then
             local tier = GetMatchTier(lowerName, queryLower)
             local existing = tier and seenRows[lowerName]
             if existing then
-                -- Keep accumulating duplicate object IDs (objectLowerCache already recorded above)
+                -- Keep accumulating the spawn count across IDs that share this name.
                 local spawns = SafeQuery(qdb.QueryObjectSingle, objID, "spawns")
                 if type(spawns) == "table" then
                     for _, pts in pairs(spawns) do
