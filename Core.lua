@@ -1051,6 +1051,7 @@ eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("CVAR_UPDATE")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
 pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_INTERACT_CHANGED")
+pcall(eventFrame.RegisterEvent, eventFrame, "USER_WAYPOINT_UPDATED")
 
 local questSyncTimer = nil
 local function BroadcastQuestProgress()
@@ -1223,6 +1224,10 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if IsInGroup and IsInGroup() then
             ScheduleQuestProgressSync(1.5)
         end
+    elseif event == "USER_WAYPOINT_UPDATED" then
+        if NS.Map and NS.Map.OnUserWaypointUpdated then
+            NS.Map.OnUserWaypointUpdated()
+        end
     elseif event == "CVAR_UPDATE" and arg1 == "ActionButtonUseKeyDown" then
         NS.UpdateButtonClickRegistration()
     end
@@ -1262,6 +1267,10 @@ SlashCmdList["MOBSNIPER"] = function(msg)
             else
                 NS.Map.PinNearestFromWatchList()
             end
+        end
+    elseif cmd == "unpin" or cmd == "clearpin" then
+        if NS.Map and NS.Map.ClearWaypoint then
+            NS.Map.ClearWaypoint()
         end
     elseif cmd == "map" then
         if NS.Map then

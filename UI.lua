@@ -239,6 +239,9 @@ local function ApplyModelCamera(model)
     if model._msCamScale ~= nil then
         pcall(model.SetCamDistanceScale, model, model._msCamScale)
     end
+    if model._msPosY ~= nil or model._msPosZ ~= nil then
+        pcall(model.SetPosition, model, 0, model._msPosY or 0, model._msPosZ or 0)
+    end
     if model._msFacing ~= nil then
         pcall(model.SetFacing, model, model._msFacing)
     end
@@ -335,6 +338,8 @@ local PREVIEW_DEFAULT_FACING = 0
 local PREVIEW_DEFAULT_CAM = 1.25
 local PREVIEW_MIN_CAM = 0.55 -- ~2.3x zoomed in
 local PREVIEW_MAX_CAM = 2.40 -- ~0.5x zoomed out
+local PREVIEW_MAX_PAN_Y = 1.6
+local PREVIEW_MAX_PAN_Z = 2.4
 
 local function UpdatePreviewModelUI(card)
     if not card then return end
@@ -345,7 +350,7 @@ local function UpdatePreviewModelUI(card)
     end
 end
 
-local function SetPreviewModelView(card, facing, camScale)
+local function SetPreviewModelView(card, facing, camScale, posY, posZ)
     if not card or not card.model then return end
     local TWO_PI = math.pi * 2
     if facing ~= nil then
@@ -357,6 +362,17 @@ local function SetPreviewModelView(card, facing, camScale)
         card.camScale = math.max(PREVIEW_MIN_CAM, math.min(PREVIEW_MAX_CAM, camScale))
         card.model._msCamScale = card.camScale
         pcall(card.model.SetCamDistanceScale, card.model, card.camScale)
+    end
+    if posY ~= nil or posZ ~= nil then
+        if posY ~= nil then
+            card.posY = math.max(-PREVIEW_MAX_PAN_Y, math.min(PREVIEW_MAX_PAN_Y, posY))
+        end
+        if posZ ~= nil then
+            card.posZ = math.max(-PREVIEW_MAX_PAN_Z, math.min(PREVIEW_MAX_PAN_Z, posZ))
+        end
+        card.model._msPosY = card.posY or 0
+        card.model._msPosZ = card.posZ or 0
+        pcall(card.model.SetPosition, card.model, 0, card.model._msPosY, card.model._msPosZ)
     end
     UpdatePreviewModelUI(card)
 end
@@ -397,6 +413,10 @@ local function RenderSidePanelState()
                 previewCard._lastModelID = npcID
                 previewCard.facing = PREVIEW_DEFAULT_FACING
                 previewCard.camScale = PREVIEW_DEFAULT_CAM
+                previewCard.posY = 0
+                previewCard.posZ = 0
+                previewCard.model._msPosY = 0
+                previewCard.model._msPosZ = 0
                 ApplyPortraitModel(previewCard.model, nil, npcID, nil, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
                 UpdatePreviewModelUI(previewCard)
             end
@@ -425,6 +445,10 @@ local function RenderSidePanelState()
                 previewCard._lastModelID = leadID
                 previewCard.facing = PREVIEW_DEFAULT_FACING
                 previewCard.camScale = PREVIEW_DEFAULT_CAM
+                previewCard.posY = 0
+                previewCard.posZ = 0
+                previewCard.model._msPosY = 0
+                previewCard.model._msPosZ = 0
                 ApplyPortraitModel(previewCard.model, nil, leadID, nil, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
                 UpdatePreviewModelUI(previewCard)
             end
@@ -489,6 +513,39 @@ local function RenderSidePanelState()
         end
     else
         previewCard.infoLabel:SetText("|cff888888Hover a mob or object • Click map to pin|r")
+    end
+
+    if NS.RefreshPinButtons then NS.RefreshPinButtons() end
+end
+
+function NS.RefreshPinButtons()
+    if previewCard and previewCard.pinNearestBtn then
+        local isPinnedHere = NS.Map and (
+            (sideState.mode == "MOB" and sideState.mobName and NS.Map.IsMobPinned and NS.Map.IsMobPinned(sideState.mobName))
+            or (sideState.mode ~= "MOB" and NS.Map.HasActiveWaypoint and NS.Map.HasActiveWaypoint())
+        )
+        previewCard.pinNearestBtn:SetSelected(isPinnedHere)
+        previewCard.pinNearestBtn:SetText(isPinnedHere and "Unpin" or "Pin Nearest")
+    end
+    for _, row in ipairs(watchRows) do
+        if row and row:IsShown() and row.pin and row.pin._mobName then
+            local p = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(row.pin._mobName)
+            row.pin:SetSelected(p)
+        end
+    end
+    for _, row in ipairs(headerRowPool) do
+        if row and row:IsShown() and row.pinBtn and row.pinBtn:IsShown() and row.pinBtn._mobName then
+            local p = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(row.pinBtn._mobName)
+            row.pinBtn:SetSelected(p)
+            row.pinBtn:SetText(p and "Unp" or "Pin")
+        end
+    end
+    for _, sub in ipairs(subRowPool) do
+        if sub and sub:IsShown() and sub.pinBtn and sub.pinBtn:IsShown() and sub.pinBtn._mobName then
+            local p = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(sub.pinBtn._mobName)
+            sub.pinBtn:SetSelected(p)
+            sub.pinBtn:SetText(p and "Unp" or "Pin")
+        end
     end
 end
 
@@ -671,13 +728,13 @@ local function CreatePreviewCard()
 
     local mHint = modelOverlay:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     mHint:SetPoint("BOTTOMLEFT", modelOverlay, "BOTTOMLEFT", 7, 6)
-    mHint:SetText("Drag: Rotate • Scroll: Zoom")
+    mHint:SetText("L-Drag: Spin • R-Drag: Move")
     mHint:SetAlpha(0.75)
 
     local mResetBtn = CreateFlatButton(modelOverlay, 24, 16, "1x")
     mResetBtn:SetPoint("BOTTOMRIGHT", modelOverlay, "BOTTOMRIGHT", -6, 5)
     mResetBtn:SetScript("OnClick", function()
-        SetPreviewModelView(p, PREVIEW_DEFAULT_FACING, PREVIEW_DEFAULT_CAM)
+        SetPreviewModelView(p, PREVIEW_DEFAULT_FACING, PREVIEW_DEFAULT_CAM, 0, 0)
     end)
 
     local mZoomOutBtn = CreateFlatButton(modelOverlay, 16, 16, "-")
@@ -745,11 +802,23 @@ local function CreatePreviewCard()
     infoLabel:SetWordWrap(true)
     p.infoLabel = infoLabel
 
-    -- Bottom action buttons: Pin Nearest | World Map | Watch Map
+    -- Bottom action buttons: Pin Nearest / Unpin | World Map | Watch Map
     local pinNearestBtn = CreateFlatButton(p, 84, 24, "Pin Nearest")
     pinNearestBtn:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 11, 14)
-    pinNearestBtn:SetScript("OnClick", function()
+    pinNearestBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    pinNearestBtn:SetScript("OnClick", function(_, button)
         if not NS.Map then return end
+        local isPinnedHere = (sideState.mode == "MOB" and sideState.mobName and NS.Map.IsMobPinned and NS.Map.IsMobPinned(sideState.mobName))
+            or (sideState.mode ~= "MOB" and NS.Map.HasActiveWaypoint and NS.Map.HasActiveWaypoint())
+        if button == "RightButton" then
+            if NS.Map.HasActiveWaypoint and NS.Map.HasActiveWaypoint() then
+                NS.Map.ClearWaypoint()
+                return
+            end
+        elseif isPinnedHere then
+            NS.Map.ClearWaypoint()
+            return
+        end
         if sideState.mode == "MOB" and sideState.mobName then
             NS.Map.PinNearestForMob(sideState.mobName, sideState.npcID, sideState.objectID)
         else
@@ -757,6 +826,26 @@ local function CreatePreviewCard()
             NS.Map.PinNearestFromWatchList(curZone and curZone.uiMapID)
         end
     end)
+    pinNearestBtn:HookScript("OnEnter", function(selfBtn)
+        local isPinnedHere = NS.Map and (
+            (sideState.mode == "MOB" and sideState.mobName and NS.Map.IsMobPinned and NS.Map.IsMobPinned(sideState.mobName))
+            or (sideState.mode ~= "MOB" and NS.Map.HasActiveWaypoint and NS.Map.HasActiveWaypoint())
+        )
+        GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+        if isPinnedHere then
+            GameTooltip:AddLine("Unpin 3D Waypoint", 1, 0.65, 0.25)
+            GameTooltip:AddLine("Left-Click: Clear the active 3D waypoint pin.", 1, 1, 1)
+        else
+            GameTooltip:AddLine("Pin Nearest Spawn", 0.15, 0.95, 0.45)
+            GameTooltip:AddLine("Left-Click: Drop a 3D waypoint to the closest spawn.", 1, 1, 1)
+            if NS.Map and NS.Map.HasActiveWaypoint and NS.Map.HasActiveWaypoint() then
+                GameTooltip:AddLine("Right-Click: Clear current 3D waypoint.", 0.85, 0.85, 0.85)
+            end
+        end
+        GameTooltip:Show()
+    end)
+    pinNearestBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    p.pinNearestBtn = pinNearestBtn
 
     local openMapBtn = CreateFlatButton(p, 84, 24, "World Map")
     openMapBtn:SetPoint("LEFT", pinNearestBtn, "RIGHT", 3, 0)
@@ -770,34 +859,68 @@ local function CreatePreviewCard()
         end
         NS.Map.OpenWorldMapToMob(sideState.mobName, sideState.npcID, zMapID, sideState.objectID, viewX, viewY)
     end)
+    openMapBtn:HookScript("OnEnter", function(selfBtn)
+        GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+        GameTooltip:AddLine("Open World Map", 0.25, 0.85, 1.0)
+        GameTooltip:AddLine("Opens and zooms the World Map (or glides OpenMap) onto these spawns.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    openMapBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
     local watchMapBtn = CreateFlatButton(p, 84, 24, "Watch Map")
     watchMapBtn:SetPoint("LEFT", openMapBtn, "RIGHT", 3, 0)
     watchMapBtn:SetScript("OnClick", function()
         ShowWatchListMap()
     end)
+    watchMapBtn:HookScript("OnEnter", function(selfBtn)
+        GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+        GameTooltip:AddLine("Show All Watched Mobs", 0.15, 0.95, 0.45)
+        GameTooltip:AddLine("Unlocks single-mob preview and displays all mobs in your Watch List together on one map.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    watchMapBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
     p.facing = PREVIEW_DEFAULT_FACING
     p.camScale = PREVIEW_DEFAULT_CAM
+    p.posY = 0
+    p.posZ = 0
     p._draggingModel = false
+    p._panningModel = false
+    p._panMoved = false
     p._dragStartX = 0
+    p._dragStartY = 0
     p._dragStartFacing = PREVIEW_DEFAULT_FACING
+    p._dragStartPosY = 0
+    p._dragStartPosZ = 0
 
-    -- Left-drag horizontally to rotate the standing 3D model; Right-click to reset rotation & zoom
+    -- Left-drag: rotate 360°; Right-drag: pan vertically (Y/Z) & horizontally; quick Right-click: reset view
     m:SetScript("OnMouseDown", function(self, button)
+        local cx, cy = 0, 0
+        if GetCursorPosition then cx, cy = GetCursorPosition() end
         if button == "LeftButton" then
             p._draggingModel = true
-            local cx = GetCursorPosition and GetCursorPosition() or 0
             p._dragStartX = cx
             p._dragStartFacing = p.facing or PREVIEW_DEFAULT_FACING
         elseif button == "RightButton" then
-            SetPreviewModelView(p, PREVIEW_DEFAULT_FACING, PREVIEW_DEFAULT_CAM)
+            p._panningModel = true
+            p._panMoved = false
+            p._dragStartX = cx
+            p._dragStartY = cy
+            p._dragStartPosY = p.posY or 0
+            p._dragStartPosZ = p.posZ or 0
         end
     end)
 
     m:SetScript("OnMouseUp", function(self, button)
         if button == "LeftButton" then
             p._draggingModel = false
+        elseif button == "RightButton" then
+            local wasMoved = p._panMoved
+            p._panningModel = false
+            p._panMoved = false
+            if not wasMoved then
+                SetPreviewModelView(p, PREVIEW_DEFAULT_FACING, PREVIEW_DEFAULT_CAM, 0, 0)
+            end
         end
     end)
 
@@ -811,21 +934,42 @@ local function CreatePreviewCard()
     -- WoW wipes a PlayerModel's 3D scene when its parent hides; reset cache so reopening reloads cleanly
     p:SetScript("OnHide", function(self)
         self._draggingModel = false
+        self._panningModel = false
+        self._panMoved = false
         self._lastModelID = nil
     end)
 
     p:SetScript("OnUpdate", function(self)
-        if not self._draggingModel then return end
-        if not (self.model and self.model:IsShown()) or (IsMouseButtonDown and not IsMouseButtonDown("LeftButton")) then
+        if not self._draggingModel and not self._panningModel then return end
+        if not (self.model and self.model:IsShown()) then
             self._draggingModel = false
+            self._panningModel = false
             return
         end
+        if self._draggingModel and IsMouseButtonDown and not IsMouseButtonDown("LeftButton") then
+            self._draggingModel = false
+        end
+        if self._panningModel and IsMouseButtonDown and not IsMouseButtonDown("RightButton") then
+            self._panningModel = false
+        end
+        if not self._draggingModel and not self._panningModel then return end
+
         if GetCursorPosition then
-            local cx = GetCursorPosition()
+            local cx, cy = GetCursorPosition()
             local effScale = (self.model.GetEffectiveScale and self.model:GetEffectiveScale()) or 1
             if effScale <= 0 then effScale = 1 end
             local dx = (cx - self._dragStartX) / effScale
-            SetPreviewModelView(self, self._dragStartFacing + dx * 0.016, nil)
+            local dy = (cy - self._dragStartY) / effScale
+            if self._draggingModel then
+                SetPreviewModelView(self, self._dragStartFacing + dx * 0.016, nil)
+            end
+            if self._panningModel then
+                if math.abs(dx) > 3 or math.abs(dy) > 3 then
+                    self._panMoved = true
+                end
+                local panSpeed = 0.0065 * (self.camScale or PREVIEW_DEFAULT_CAM)
+                SetPreviewModelView(self, nil, nil, self._dragStartPosY + dx * panSpeed, self._dragStartPosZ + dy * panSpeed)
+            end
         end
     end)
 
@@ -1654,9 +1798,15 @@ local function RenderResults()
                 row.sub:SetPoint("RIGHT", row, "RIGHT", -104, 0)
             end
 
+            row.pinBtn._mobName = singleMob
+            local singlePinned = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(singleMob)
+            row.pinBtn:SetSelected(singlePinned)
+            row.pinBtn:SetText(singlePinned and "Unp" or "Pin")
             row.pinBtn:SetScript("OnClick", function()
                 if not NS.Map then return end
-                if item.spotUiMapID and item.spotX and item.spotY then
+                if NS.Map.IsMobPinned and NS.Map.IsMobPinned(singleMob) then
+                    NS.Map.ClearWaypoint()
+                elseif item.spotUiMapID and item.spotX and item.spotY then
                     NS.Map.SetWaypoint(item.spotUiMapID, item.spotX, item.spotY, singleMob)
                 else
                     NS.Map.PinNearestForMob(singleMob, singleID, singleObjID)
@@ -1729,8 +1879,17 @@ local function RenderResults()
                 sub.cb:SetScript("OnClick", function()
                     NS.ToggleMob(mobName, subIsObj)
                 end)
+                sub.pinBtn._mobName = mobName
+                local subPinned = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName)
+                sub.pinBtn:SetSelected(subPinned)
+                sub.pinBtn:SetText(subPinned and "Unp" or "Pin")
                 sub.pinBtn:SetScript("OnClick", function()
-                    if NS.Map then NS.Map.PinNearestForMob(mobName, subID) end
+                    if not NS.Map then return end
+                    if NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName) then
+                        NS.Map.ClearWaypoint()
+                    else
+                        NS.Map.PinNearestForMob(mobName, subID)
+                    end
                 end)
                 sub:EnableMouse(true)
                 sub:SetScript("OnEnter", function()
@@ -1865,9 +2024,15 @@ function NS.RefreshWatchListUI()
             row.pin:SetPoint("RIGHT", row.up, "LEFT", -2, 0)
             row.pin:HookScript("OnEnter", function(self)
                 local mn = self._mobName or "mob"
+                local isPinned = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(mn)
                 GameTooltip:SetOwner(self, "ANCHOR_TOP")
-                GameTooltip:AddLine("Pin Nearest Spawn", 0.2, 1, 0.5)
-                GameTooltip:AddLine("Drops a 3D waypoint to the closest " .. mn .. " spawn.", 1, 1, 1)
+                if isPinned then
+                    GameTooltip:AddLine("Unpin 3D Waypoint", 1, 0.65, 0.25)
+                    GameTooltip:AddLine("Removes the active 3D waypoint for " .. mn .. ".", 1, 1, 1)
+                else
+                    GameTooltip:AddLine("Pin Nearest Spawn", 0.2, 1, 0.5)
+                    GameTooltip:AddLine("Drops a 3D waypoint to the closest " .. mn .. " spawn.", 1, 1, 1)
+                end
                 GameTooltip:Show()
             end)
             row.pin:HookScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1917,8 +2082,15 @@ function NS.RefreshWatchListUI()
         end)
         row:SetScript("OnLeave", HideMobPreview)
         row.pin._mobName = mobName
+        local wPinned = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName)
+        row.pin:SetSelected(wPinned)
         row.pin:SetScript("OnClick", function()
-            if NS.Map then NS.Map.PinNearestForMob(mobName, wID) end
+            if not NS.Map then return end
+            if NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName) then
+                NS.Map.ClearWaypoint()
+            else
+                NS.Map.PinNearestForMob(mobName, wID)
+            end
         end)
         row.up:SetAlpha(i > 1 and 1 or 0.35)
         row.down:SetAlpha(i < #list and 1 or 0.35)

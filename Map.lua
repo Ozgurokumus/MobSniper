@@ -73,7 +73,10 @@ local worldShownW = 0
 local worldShownH = 0
 local worldShownScale = 1
 local worldShownMax = nil
-local isolatedMobLower = nil
+local hiddenMobs = {} -- [lowerName] = true when toggled OFF in Zone Spawns legend
+local activePinnedMobLower = nil
+local activePinnedSpot = nil -- { uiMapID, x, y }
+local lastTomTomUID = nil
 
 local minimapPinPool = {}
 local minimapActivePins = 0
@@ -131,6 +134,59 @@ local function ClusterSpawns(spawns, radius)
     return clusters
 end
 
+function Map.HasActiveWaypoint()
+    if C_Map and C_Map.HasUserWaypoint then
+        local ok, has = pcall(C_Map.HasUserWaypoint)
+        if ok and has then
+            return true
+        end
+        if not lastTomTomUID then
+            activePinnedMobLower = nil
+            activePinnedSpot = nil
+            return false
+        end
+    end
+    return (activePinnedMobLower ~= nil) or (lastTomTomUID ~= nil)
+end
+
+function Map.IsMobPinned(mobName)
+    if type(mobName) ~= "string" or mobName == "" then return false end
+    if not activePinnedMobLower then return false end
+    if string.lower(mobName) ~= activePinnedMobLower then return false end
+    return Map.HasActiveWaypoint()
+end
+
+function Map.ClearWaypoint(silent)
+    local hadAny = Map.HasActiveWaypoint() or (worldFocusTarget ~= nil)
+    if C_SuperTrack and C_SuperTrack.SetSuperTrackedUserWaypoint then
+        pcall(C_SuperTrack.SetSuperTrackedUserWaypoint, false)
+    end
+    if C_Map and C_Map.ClearUserWaypoint then
+        pcall(C_Map.ClearUserWaypoint)
+    end
+    if lastTomTomUID and TomTom and TomTom.RemoveWaypoint then
+        pcall(TomTom.RemoveWaypoint, TomTom, lastTomTomUID)
+    end
+    lastTomTomUID = nil
+    activePinnedMobLower = nil
+    activePinnedSpot = nil
+    worldFocusTarget = nil
+    worldDirty = true
+    if WorldMapFrame and WorldMapFrame:IsShown() then
+        -- RedrawWorldMap runs on next frame or immediately via Map.RefreshPins
+        Map.RefreshPins()
+    end
+    if NS.RefreshPinButtons then NS.RefreshPinButtons() end
+    if not silent then
+        if hadAny then
+            NS.Print("Cleared 3D waypoint pin.")
+        else
+            NS.Print("No active 3D waypoint pin to clear.")
+        end
+    end
+    return hadAny
+end
+
 function Map.SetWaypoint(uiMapID, x, y, label, yards)
     if type(uiMapID) ~= "number" or uiMapID <= 0 or type(x) ~= "number" or type(y) ~= "number" then
         return false
@@ -160,15 +216,29 @@ function Map.SetWaypoint(uiMapID, x, y, label, yards)
         end
     end
 
-    -- Optional TomTom arrow integration if installed
+    -- Optional TomTom arrow integration if installed (replace prior MobSniper pin so arrows don't pile up)
+    if lastTomTomUID and TomTom and TomTom.RemoveWaypoint then
+        pcall(TomTom.RemoveWaypoint, TomTom, lastTomTomUID)
+        lastTomTomUID = nil
+    end
     if TomTom and TomTom.AddWaypoint then
-        pcall(TomTom.AddWaypoint, TomTom, uiMapID, x / 100, y / 100, {
+        local okTT, uid = pcall(TomTom.AddWaypoint, TomTom, uiMapID, x / 100, y / 100, {
             title = label or "MobSniper Target",
             persistent = false,
             minimap = true,
             world = true,
         })
-        setAny = true
+        if okTT then
+            lastTomTomUID = uid
+            setAny = true
+        end
+    end
+
+    if setAny then
+        activePinnedMobLower = (type(label) == "string" and label ~= "") and string.lower(label) or nil
+        activePinnedSpot = { uiMapID = uiMapID, x = x, y = y }
+        worldDirty = true
+        if NS.RefreshPinButtons then NS.RefreshPinButtons() end
     end
 
     local tag = label and ("|cffffd100" .. label .. "|r ") or ""
@@ -179,6 +249,18 @@ function Map.SetWaypoint(uiMapID, x, y, label, yards)
         NS.Print(string.format("%sin |cff44ddff%s|r (%.1f, %.1f)%s.", tag, zoneName, x, y, distTxt))
     end
     return setAny
+end
+
+function Map.OnUserWaypointUpdated()
+    if C_Map and C_Map.HasUserWaypoint then
+        local ok, has = pcall(C_Map.HasUserWaypoint)
+        if ok and not has and not lastTomTomUID then
+            activePinnedMobLower = nil
+            activePinnedSpot = nil
+        end
+    end
+    worldDirty = true
+    if NS.RefreshPinButtons then NS.RefreshPinButtons() end
 end
 
 function Map.PinNearestForMob(mobName, npcID, objectID)
@@ -365,7 +447,11 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
         if data and data.zones then
             local zMap, cx, cy, zf, sp = ComputeSpawnFocus(data.zones, preferredUiMapID, pMap, px, py)
             if zMap then
-                targetMap = targetMap or zMap
+                if targetMap and targetMap ~= zMap then
+                    -- Provided preferredUiMapID did not match any spawn zone (e.g. player on another continent)
+                    fx, fy = nil, nil
+                end
+                targetMap = zMap
                 spawnSpan = sp or spawnSpan
                 if not fx or not fy then
                     fx, fy = cx, cy
@@ -390,7 +476,10 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
             end
             local zMap, cx, cy, zf, sp = ComputeSpawnFocus(allZones, preferredUiMapID, pMap, px, py)
             if zMap then
-                targetMap = targetMap or zMap
+                if targetMap and targetMap ~= zMap then
+                    fx, fy = nil, nil
+                end
+                targetMap = zMap
                 spawnSpan = sp or spawnSpan
                 if not fx or not fy then
                     fx, fy = cx, cy
@@ -639,11 +728,7 @@ local function AcquireWorldPin(idx)
         end
         AppendQuestProgressToTooltip(GameTooltip, d.mobName, d.npcID, d.objectID)
         GameTooltip:AddLine("Left-Click: Set 3D Waypoint", 0.2, 1, 0.5)
-        if isolatedMobLower == string.lower(d.mobName) then
-            GameTooltip:AddLine("Right-Click: Show all watched mobs", 0.85, 0.85, 0.85)
-        else
-            GameTooltip:AddLine("Right-Click: Isolate this mob on map", 0.85, 0.85, 0.85)
-        end
+        GameTooltip:AddLine("Right-Click: Hide this mob on map", 0.85, 0.85, 0.85)
         GameTooltip:Show()
     end)
     pin:SetScript("OnLeave", function(self)
@@ -654,11 +739,19 @@ local function AcquireWorldPin(idx)
         local d = self._data
         if not d then return end
         if button == "LeftButton" then
-            Map.SetWaypoint(d.uiMapID, d.x, d.y, d.mobName)
+            if activePinnedSpot and Map.IsMobPinned(d.mobName)
+                and activePinnedSpot.uiMapID == d.uiMapID
+                and math.abs(activePinnedSpot.x - d.x) < 0.25
+                and math.abs(activePinnedSpot.y - d.y) < 0.25 then
+                Map.ClearWaypoint()
+            else
+                Map.SetWaypoint(d.uiMapID, d.x, d.y, d.mobName)
+            end
         elseif button == "RightButton" then
             local lower = string.lower(d.mobName)
-            isolatedMobLower = (isolatedMobLower == lower) and nil or lower
+            hiddenMobs[lower] = true
             worldDirty = true
+            RefreshMinimapPins()
         end
     end)
     worldPinPool[idx] = pin
@@ -895,7 +988,7 @@ local function EnsureWorldLegend()
     if worldLegend or not WorldMapFrame then return end
     EnsureWorldTogglePill()
     local lg = CreateFrame("Frame", "MobSniperWorldMapLegend", WorldMapFrame, "BackdropTemplate")
-    lg:SetWidth(204)
+    lg:SetWidth(252)
     lg:SetHeight(48)
     if lg.SetClampedToScreen then lg:SetClampedToScreen(true) end
     lg:SetBackdrop(FLAT_BACKDROP)
@@ -913,24 +1006,50 @@ local function EnsureWorldLegend()
     hdr:SetText("|cff00ff88Zone Spawns|r")
     lg.header = hdr
 
-    local pinNearBtn = CreateFrame("Button", nil, lg, "BackdropTemplate")
-    pinNearBtn:SetSize(68, 16)
-    pinNearBtn:SetPoint("TOPRIGHT", lg, "TOPRIGHT", -6, -5)
-    pinNearBtn:SetBackdrop(FLAT_BACKDROP)
-    pinNearBtn:SetBackdropColor(0.12, 0.13, 0.16, 1)
-    pinNearBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
-    local pfs = pinNearBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pfs:SetPoint("CENTER")
-    pfs:SetText("Pin Nearest")
-    pinNearBtn:SetScript("OnClick", function()
-        Map.PinNearestFromWatchList(worldShownMapId)
+    -- Clean 1-click None / All toggle in header (per-mob Go & Pin buttons live directly on each mob row)
+    local toggleAllBtn = CreateFrame("Button", nil, lg, "BackdropTemplate")
+    toggleAllBtn:SetSize(44, 16)
+    toggleAllBtn:SetPoint("TOPRIGHT", lg, "TOPRIGHT", -6, -5)
+    toggleAllBtn:SetBackdrop(FLAT_BACKDROP)
+    toggleAllBtn:SetBackdropColor(0.12, 0.13, 0.16, 1)
+    toggleAllBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+    local tfs = toggleAllBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    tfs:SetPoint("CENTER")
+    tfs:SetText("None")
+    toggleAllBtn.text = tfs
+    toggleAllBtn:SetScript("OnClick", function(self)
+        local entries = lg._entries
+        if not entries or #entries == 0 then return end
+        local anyVisible = false
+        for _, info in ipairs(entries) do
+            if not hiddenMobs[string.lower(info.mobName)] then
+                anyVisible = true
+                break
+            end
+        end
+        for _, info in ipairs(entries) do
+            local lower = string.lower(info.mobName)
+            if anyVisible then
+                hiddenMobs[lower] = true
+            else
+                hiddenMobs[lower] = nil
+            end
+        end
+        worldDirty = true
+        RefreshMinimapPins()
     end)
-    pinNearBtn:SetScript("OnEnter", function(self)
+    toggleAllBtn:SetScript("OnEnter", function(self)
         self:SetBackdropBorderColor(0.15, 0.95, 0.45, 1)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine(self.text:GetText() == "None" and "Unselect All" or "Select All", 0.15, 0.95, 0.45)
+        GameTooltip:AddLine("Quickly hide or show all mobs listed in this zone.", 1, 1, 1, true)
+        GameTooltip:Show()
     end)
-    pinNearBtn:SetScript("OnLeave", function(self)
+    toggleAllBtn:SetScript("OnLeave", function(self)
         self:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+        GameTooltip:Hide()
     end)
+    lg.toggleAllBtn = toggleAllBtn
 
     lg.rows = {}
     lg:Hide()
@@ -946,6 +1065,18 @@ local function UpdateWorldLegend(entries, uiMapID)
         return
     end
     LayoutWorldMapChrome()
+    worldLegend._entries = entries
+
+    local anyVisible = false
+    for _, info in ipairs(entries) do
+        if not hiddenMobs[string.lower(info.mobName)] then
+            anyVisible = true
+            break
+        end
+    end
+    if worldLegend.toggleAllBtn and worldLegend.toggleAllBtn.text then
+        worldLegend.toggleAllBtn.text:SetText(anyVisible and "None" or "All")
+    end
 
     local maxShow = math.min(#entries, 8)
     for i = 1, maxShow do
@@ -953,7 +1084,7 @@ local function UpdateWorldLegend(entries, uiMapID)
         local row = worldLegend.rows[i]
         if not row then
             row = CreateFrame("Button", nil, worldLegend)
-            row:SetSize(184, 18)
+            row:SetSize(240, 18)
             row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
             row.bg = row:CreateTexture(nil, "BACKGROUND")
@@ -965,9 +1096,85 @@ local function UpdateWorldLegend(entries, uiMapID)
             row.dot:SetPoint("LEFT", row, "LEFT", 2, 0)
             row.dot:SetTexture(CIRCLE_TEX)
 
+            local pinBtn = CreateFrame("Button", nil, row, "BackdropTemplate")
+            pinBtn:SetSize(34, 15)
+            pinBtn:SetPoint("RIGHT", row, "RIGHT", -1, 0)
+            pinBtn:SetBackdrop(FLAT_BACKDROP)
+            pinBtn:SetBackdropColor(0.11, 0.12, 0.15, 0.95)
+            pinBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+            local pinFs = pinBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            pinFs:SetPoint("CENTER")
+            pinFs:SetText("Pin")
+            pinBtn.text = pinFs
+            pinBtn:SetScript("OnEnter", function(selfBtn)
+                selfBtn:SetBackdropBorderColor(0.15, 0.95, 0.45, 1)
+                local d = selfBtn._info
+                if not d then return end
+                GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+                if Map.IsMobPinned(d.mobName) then
+                    GameTooltip:AddLine("Unpin " .. d.mobName, 1, 0.65, 0.25)
+                    GameTooltip:AddLine("Removes the active 3D waypoint pin.", 1, 1, 1)
+                else
+                    GameTooltip:AddLine("Pin Nearest " .. d.mobName, 0.15, 0.95, 0.45)
+                    GameTooltip:AddLine("Drops a 3D waypoint to the closest spawn.", 1, 1, 1)
+                end
+                GameTooltip:Show()
+            end)
+            pinBtn:SetScript("OnLeave", function(selfBtn)
+                local d = selfBtn._info
+                if d and Map.IsMobPinned(d.mobName) then
+                    selfBtn:SetBackdropBorderColor(0.15, 0.95, 0.45, 0.85)
+                else
+                    selfBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+                end
+                GameTooltip:Hide()
+            end)
+            pinBtn:SetScript("OnClick", function(selfBtn)
+                local d = selfBtn._info
+                if not d then return end
+                if Map.IsMobPinned(d.mobName) then
+                    Map.ClearWaypoint()
+                else
+                    Map.PinNearestForMob(d.mobName, d.npcID, d.objectID)
+                end
+            end)
+            row.pinBtn = pinBtn
+
+            local goBtn = CreateFrame("Button", nil, row, "BackdropTemplate")
+            goBtn:SetSize(24, 15)
+            goBtn:SetPoint("RIGHT", pinBtn, "LEFT", -2, 0)
+            goBtn:SetBackdrop(FLAT_BACKDROP)
+            goBtn:SetBackdropColor(0.11, 0.12, 0.15, 0.95)
+            goBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+            local goFs = goBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            goFs:SetPoint("CENTER")
+            goFs:SetText("Go")
+            goBtn:SetScript("OnEnter", function(selfBtn)
+                selfBtn:SetBackdropBorderColor(0.25, 0.85, 1.0, 1)
+                local d = selfBtn._info
+                if not d then return end
+                GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+                GameTooltip:AddLine("Focus " .. d.mobName, 0.25, 0.85, 1.0)
+                GameTooltip:AddLine("Zooms & centers the World Map onto this mob's spawns.", 1, 1, 1, true)
+                GameTooltip:Show()
+            end)
+            goBtn:SetScript("OnLeave", function(selfBtn)
+                selfBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+                GameTooltip:Hide()
+            end)
+            goBtn:SetScript("OnClick", function(selfBtn)
+                local d = selfBtn._info
+                if d then
+                    hiddenMobs[string.lower(d.mobName)] = nil
+                    worldDirty = true
+                    Map.OpenWorldMapToMob(d.mobName, d.npcID, d.uiMapID or worldShownMapId, d.objectID)
+                end
+            end)
+            row.goBtn = goBtn
+
             row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             row.text:SetPoint("LEFT", row.dot, "RIGHT", 6, 0)
-            row.text:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+            row.text:SetPoint("RIGHT", goBtn, "LEFT", -4, 0)
             row.text:SetJustifyH("LEFT")
             row.text:SetWordWrap(false)
 
@@ -977,33 +1184,76 @@ local function UpdateWorldLegend(entries, uiMapID)
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", worldLegend, "TOPLEFT", 6, -24 - (i - 1) * 19)
         row.dot:SetTexture(info.isObject and WHITE8X8 or CIRCLE_TEX)
-        row.dot:SetVertexColor(info.r, info.g, info.b, 1)
-        local isIso = (isolatedMobLower == string.lower(info.mobName))
-        local alpha = (not isolatedMobLower or isIso) and 1 or 0.42
-        row:SetAlpha(alpha)
-        row.bg:SetColorTexture(info.r, info.g, info.b, isIso and 0.18 or 0)
+        local mobLower = string.lower(info.mobName)
+        local isShown = not hiddenMobs[mobLower]
+        row.dot:SetVertexColor(info.r, info.g, info.b, isShown and 1 or 0.35)
+        row.text:SetAlpha(isShown and 1 or 0.40)
+        row.bg:SetColorTexture(info.r, info.g, info.b, isShown and 0.12 or 0)
         row.text:SetText(string.format("%s |cff999999(%d)|r", info.mobName, info.spawnCount))
+        row.pinBtn._info = info
+        row.goBtn._info = info
+        local isPinned = Map.IsMobPinned(info.mobName)
+        if row.pinBtn.text then
+            row.pinBtn.text:SetText(isPinned and "|cff22ff77Unpin|r" or "Pin")
+        end
+        if isPinned then
+            row.pinBtn:SetBackdropBorderColor(0.15, 0.95, 0.45, 0.85)
+        else
+            row.pinBtn:SetBackdropBorderColor(0.26, 0.28, 0.34, 1)
+        end
         row:SetScript("OnClick", function(_, btn)
             if btn == "RightButton" then
-                Map.PinNearestForMob(info.mobName, info.npcID, info.objectID)
-            else
-                local lower = string.lower(info.mobName)
-                isolatedMobLower = (isolatedMobLower == lower) and nil or lower
+                if Map.IsMobPinned(info.mobName) then
+                    Map.ClearWaypoint()
+                else
+                    Map.PinNearestForMob(info.mobName, info.npcID, info.objectID)
+                end
+            elseif IsShiftKeyDown and IsShiftKeyDown() then
+                -- Shift+Left-Click: solo this mob (or show all if already soloed)
+                local othersVisible = false
+                for _, other in ipairs(entries) do
+                    local ol = string.lower(other.mobName)
+                    if ol ~= mobLower and not hiddenMobs[ol] then
+                        othersVisible = true
+                        break
+                    end
+                end
+                if othersVisible or hiddenMobs[mobLower] then
+                    for _, other in ipairs(entries) do
+                        local ol = string.lower(other.mobName)
+                        hiddenMobs[ol] = (ol ~= mobLower) and true or nil
+                    end
+                else
+                    for _, other in ipairs(entries) do
+                        hiddenMobs[string.lower(other.mobName)] = nil
+                    end
+                end
                 worldDirty = true
+                RefreshMinimapPins()
+            else
+                -- Left-Click: toggle this mob ON / OFF independently (allows unselecting all)
+                if hiddenMobs[mobLower] then
+                    hiddenMobs[mobLower] = nil
+                else
+                    hiddenMobs[mobLower] = true
+                end
+                worldDirty = true
+                RefreshMinimapPins()
             end
         end)
         row:SetScript("OnEnter", function(self)
-            self.bg:SetColorTexture(info.r, info.g, info.b, 0.22)
+            self.bg:SetColorTexture(info.r, info.g, info.b, 0.24)
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
             GameTooltip:AddLine(info.mobName, info.r, info.g, info.b)
             AppendQuestProgressToTooltip(GameTooltip, info.mobName, info.npcID, info.objectID)
-            GameTooltip:AddLine("Left-Click: Isolate / Show all on map", 1, 1, 1)
-            GameTooltip:AddLine("Right-Click: Pin nearest 3D waypoint", 0.2, 1, 0.5)
+            GameTooltip:AddLine(hiddenMobs[mobLower] and "Left-Click: Show on map" or "Left-Click: Hide on map", 1, 1, 1)
+            GameTooltip:AddLine("Shift+Left-Click: Solo this mob", 0.82, 0.82, 0.82)
+            GameTooltip:AddLine(Map.IsMobPinned(info.mobName) and "Right-Click: Unpin 3D waypoint" or "Right-Click: Pin nearest 3D waypoint", 0.2, 1, 0.5)
             GameTooltip:Show()
         end)
         row:SetScript("OnLeave", function(self)
-            local iso = (isolatedMobLower == string.lower(info.mobName))
-            self.bg:SetColorTexture(info.r, info.g, info.b, iso and 0.18 or 0)
+            local shownNow = not hiddenMobs[mobLower]
+            self.bg:SetColorTexture(info.r, info.g, info.b, shownNow and 0.12 or 0)
             GameTooltip:Hide()
         end)
         row:Show()
@@ -1122,14 +1372,15 @@ local function RedrawWorldMap()
                                 mobName = mobName,
                                 npcID = data.npcID,
                                 objectID = data.objectID,
+                                uiMapID = z.uiMapID,
                                 isObject = isObj,
                                 r = r, g = g, b = b,
                                 spawnCount = #z.spawns,
                             }
                         end
 
-                        local isIsoMatch = (not isolatedMobLower) or (isolatedMobLower == string.lower(mobName))
-                        if isIsoMatch then
+                        local isVisibleMob = not hiddenMobs[string.lower(mobName)]
+                        if isVisibleMob then
                             -- Draw dashed patrol paths (waypoints) beneath pins
                             for _, route in ipairs(z.waypoints) do
                                 for i = 1, #route - 1 do
@@ -1406,21 +1657,23 @@ RefreshMinimapPins = function()
     if not watchList or #watchList == 0 then return end
 
     for _, mobName in ipairs(watchList) do
-        local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName) or NS.DB.GetMobSpawnData(mobName)
-        if data and data.zones then
-            local r, g, b = NS.GetMobColor(mobName)
-            local isObj = data.isObject or (NS.IsObjectTarget and NS.IsObjectTarget(mobName))
-            for _, z in ipairs(data.zones) do
-                if z.uiMapID and z.uiMapID > 0 and z.hasCoords then
-                    local clusters = ClusterSpawns(z.spawns, 2.0)
-                    local cap = math.min(#clusters, 25)
-                    for i = 1, cap do
-                        local c = clusters[i]
-                        minimapActivePins = minimapActivePins + 1
-                        local pin = AcquireMinimapPin(minimapActivePins)
-                        SetPinStyle(pin, r, g, b, 0.92, isObj)
-                        pin._data = { mobName = mobName, npcID = data.npcID, objectID = data.objectID, x = c.x, y = c.y, r = r, g = g, b = b, isObject = isObj }
-                        pcall(hbd.AddMinimapIconMap, hbd, "MobSniper", pin, z.uiMapID, c.x / 100, c.y / 100, false, false)
+        if not hiddenMobs[string.lower(mobName)] then
+            local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName) or NS.DB.GetMobSpawnData(mobName)
+            if data and data.zones then
+                local r, g, b = NS.GetMobColor(mobName)
+                local isObj = data.isObject or (NS.IsObjectTarget and NS.IsObjectTarget(mobName))
+                for _, z in ipairs(data.zones) do
+                    if z.uiMapID and z.uiMapID > 0 and z.hasCoords then
+                        local clusters = ClusterSpawns(z.spawns, 2.0)
+                        local cap = math.min(#clusters, 25)
+                        for i = 1, cap do
+                            local c = clusters[i]
+                            minimapActivePins = minimapActivePins + 1
+                            local pin = AcquireMinimapPin(minimapActivePins)
+                            SetPinStyle(pin, r, g, b, 0.92, isObj)
+                            pin._data = { mobName = mobName, npcID = data.npcID, objectID = data.objectID, x = c.x, y = c.y, r = r, g = g, b = b, isObject = isObj }
+                            pcall(hbd.AddMinimapIconMap, hbd, "MobSniper", pin, z.uiMapID, c.x / 100, c.y / 100, false, false)
+                        end
                     end
                 end
             end
@@ -1431,9 +1684,11 @@ end
 function Map.RefreshPins()
     InitWorldMapDriver()
     EnsureOpenMapIntegration()
-    -- Clear isolation if isolated mob was removed from Watch List
-    if isolatedMobLower and not NS.IsWatchedMob(isolatedMobLower) then
-        isolatedMobLower = nil
+    -- Drop stale hiddenMobs entries for mobs removed from Watch List
+    for mobLower in pairs(hiddenMobs) do
+        if not NS.IsWatchedMob(mobLower) then
+            hiddenMobs[mobLower] = nil
+        end
     end
     worldDirty = true
     if WorldMapFrame and WorldMapFrame:IsShown() then
@@ -2110,7 +2365,13 @@ function Map.CreateMiniMapWidget(parent, width, height)
                     end)
                     pin:SetScript("OnClick", function(selfPin)
                         local d = selfPin._data
-                        if d then
+                        if not d then return end
+                        if activePinnedSpot and Map.IsMobPinned(d.mobName)
+                            and activePinnedSpot.uiMapID == d.uiMapID
+                            and math.abs(activePinnedSpot.x - d.x) < 0.25
+                            and math.abs(activePinnedSpot.y - d.y) < 0.25 then
+                            Map.ClearWaypoint()
+                        else
                             Map.SetWaypoint(d.uiMapID, d.x, d.y, d.mobName)
                         end
                     end)

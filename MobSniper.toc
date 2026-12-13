@@ -1,9 +1,9 @@
 ## Interface: 16001, 16000, 11508
-## AllowLoadGameType: standard, camelot
+## AllowLoadGameType: standard, camelot, vanilla
 ## Title: MobSniper
 ## Notes: Mob & ground object scanner, interactive 3D viewer, zoomable spawn maps, OpenMap integration, and one-click/keybind targeter.
 ## Author: MobSniper
-## Version: 1.1.1
+## Version: 1.1.2
 ## X-Curse-Project-ID: 1869777
 ## SavedVariables: MobSniperDB
 ## OptionalDeps: Questie, QuestieDB, OpenMap, EllesmereUI, EllesmereUIQuestTracker
