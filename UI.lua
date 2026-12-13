@@ -74,7 +74,31 @@ local bannerTimer = 0
 local uiTickAccum = 0
 local searchDebounceTimer = nil
 
-local mainFrame, searchBox, searchPlaceholder, favSearchBtn, resultsScroll, resultsContent, watchScroll, watchContent, watchHeader, alertBanner, previewCard, copyFrame, clearRecentBtn, tipText, mapToggleBtn, objGlowBtn, objPinBtn
+local mainFrame, searchBox, searchPlaceholder, searchClearBtn, favSearchBtn, resultsScroll, resultsContent, playerFilterPanel, watchScroll, watchContent, watchHeader, watchPlayerBox, alertBanner, previewCard, copyFrame, clearRecentBtn, tipText, mapToggleBtn, objGlowBtn, objPinBtn
+
+local CLASS_ICON_TEXTURE = "Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES"
+local PLAYER_CLASSES = {
+    { file = "WARRIOR", name = "Warrior", hex = "|cffc79c6e", r = 0.78, g = 0.61, b = 0.43, tc = { 0.00, 0.25, 0.00, 0.25 } },
+    { file = "PALADIN", name = "Paladin", hex = "|cfff58cba", r = 0.96, g = 0.55, b = 0.73, tc = { 0.00, 0.25, 0.50, 0.75 } },
+    { file = "HUNTER",  name = "Hunter",  hex = "|cffabd473", r = 0.67, g = 0.83, b = 0.45, tc = { 0.00, 0.25, 0.25, 0.50 } },
+    { file = "ROGUE",   name = "Rogue",   hex = "|cfffff569", r = 1.00, g = 0.96, b = 0.41, tc = { 0.496, 0.742, 0.00, 0.25 } },
+    { file = "PRIEST",  name = "Priest",  hex = "|cffffffff", r = 1.00, g = 1.00, b = 1.00, tc = { 0.496, 0.742, 0.25, 0.50 } },
+    { file = "SHAMAN",  name = "Shaman",  hex = "|cff0070de", r = 0.00, g = 0.44, b = 0.87, tc = { 0.25, 0.496, 0.25, 0.50 } },
+    { file = "MAGE",    name = "Mage",    hex = "|cff69ccf0", r = 0.41, g = 0.80, b = 0.94, tc = { 0.25, 0.496, 0.00, 0.25 } },
+    { file = "WARLOCK", name = "Warlock", hex = "|cff9482c9", r = 0.58, g = 0.51, b = 0.79, tc = { 0.742, 0.988, 0.25, 0.50 } },
+    { file = "DRUID",   name = "Druid",   hex = "|cffff7d0a", r = 1.00, g = 0.49, b = 0.04, tc = { 0.742, 0.988, 0.00, 0.25 } },
+}
+local PLAYER_CLASS_BY_FILE = {}
+for _, c in ipairs(PLAYER_CLASSES) do PLAYER_CLASS_BY_FILE[c.file] = c end
+
+local function ApplyClassIcon(tex, classFile)
+    if not tex or not classFile then return false end
+    local tc = (CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[classFile]) or (PLAYER_CLASS_BY_FILE[classFile] and PLAYER_CLASS_BY_FILE[classFile].tc)
+    if not tc then return false end
+    tex:SetTexture(CLASS_ICON_TEXTURE)
+    tex:SetTexCoord(tc[1] + 0.015, tc[2] - 0.015, tc[3] + 0.015, tc[4] - 0.015)
+    return true
+end
 local UpdateTabVisuals
 local lastBtnModelKey = nil
 local lastBtnLoadTime = 0
@@ -409,18 +433,21 @@ local function RenderSidePanelState()
         local lockTag = sideState.locked and " |cff88ffaa[Pinned View]|r" or ""
         previewCard.label:SetText(hex .. sideState.mobName .. "|r" .. tag .. lockTag)
         local npcID = (not sideState.isObject) and (sideState.npcID or (NS.DB and NS.DB.GetMobNPCID(sideState.mobName))) or nil
-        if npcID and npcID > 0 then
+        local liveUnit = (not sideState.isObject and (not npcID or npcID <= 0) and NS.FindLiveUnitForName)
+            and NS.FindLiveUnitForName(sideState.mobName) or nil
+        local modelKey = (npcID and npcID > 0) and npcID or (liveUnit and ("unit:" .. string.lower(sideState.mobName))) or nil
+        if modelKey then
             previewCard.noModelText:Hide()
             if previewCard.modelOverlay then previewCard.modelOverlay:Show() end
-            if previewCard._lastModelID ~= npcID or not previewCard.model:IsShown() then
-                previewCard._lastModelID = npcID
+            if previewCard._lastModelID ~= modelKey or not previewCard.model:IsShown() then
+                previewCard._lastModelID = modelKey
                 previewCard.facing = PREVIEW_DEFAULT_FACING
                 previewCard.camScale = PREVIEW_DEFAULT_CAM
                 previewCard.posY = 0
                 previewCard.posZ = 0
                 previewCard.model._msPosY = 0
                 previewCard.model._msPosZ = 0
-                ApplyPortraitModel(previewCard.model, nil, npcID, nil, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
+                ApplyPortraitModel(previewCard.model, nil, npcID, liveUnit, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
                 UpdatePreviewModelUI(previewCard)
             end
         else
@@ -430,7 +457,7 @@ local function RenderSidePanelState()
             if sideState.isObject then
                 previewCard.noModelText:SetText("|cff44ffccGround Object / Cache|r\n\nHover in-world to trigger Radar\n& auto-drop a 3D Waypoint Pin!\n\nClick any square below to pin.")
             else
-                previewCard.noModelText:SetText("Custom target (no 3D model)")
+                previewCard.noModelText:SetText("Custom / player target\n(3D model loads when nearby or targeted)")
             end
             previewCard.noModelText:Show()
         end
@@ -449,18 +476,21 @@ local function RenderSidePanelState()
             or (watchList and watchList[1])
         previewCard.label:SetText(string.format("|cff00ff88Watch List Map|r |cffaaaaaa(%d mob%s)|r", count, count == 1 and "" or "s"))
         local leadID = leadMob and (NS.DB and NS.DB.GetMobNPCID(leadMob))
-        if leadID and leadID > 0 then
+        local leadUnit = (leadMob and (not leadID or leadID <= 0) and NS.FindLiveUnitForName)
+            and NS.FindLiveUnitForName(leadMob) or nil
+        local leadKey = (leadID and leadID > 0) and leadID or (leadUnit and ("unit:" .. string.lower(leadMob))) or nil
+        if leadKey then
             previewCard.noModelText:Hide()
             if previewCard.modelOverlay then previewCard.modelOverlay:Show() end
-            if previewCard._lastModelID ~= leadID or not previewCard.model:IsShown() then
-                previewCard._lastModelID = leadID
+            if previewCard._lastModelID ~= leadKey or not previewCard.model:IsShown() then
+                previewCard._lastModelID = leadKey
                 previewCard.facing = PREVIEW_DEFAULT_FACING
                 previewCard.camScale = PREVIEW_DEFAULT_CAM
                 previewCard.posY = 0
                 previewCard.posZ = 0
                 previewCard.model._msPosY = 0
                 previewCard.model._msPosZ = 0
-                ApplyPortraitModel(previewCard.model, nil, leadID, nil, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
+                ApplyPortraitModel(previewCard.model, nil, leadID, leadUnit, 0, PREVIEW_DEFAULT_CAM, PREVIEW_DEFAULT_FACING)
                 UpdatePreviewModelUI(previewCard)
             end
         else
@@ -1235,7 +1265,7 @@ function NS.HideAlertBanner()
     end
 end
 
-function NS.ShowAlertBanner(mobName, npcID, unit, isObject)
+function NS.ShowAlertBanner(mobName, npcID, unit, isObject, customHint, classFile)
     if not alertBanner then return end
     if MobSniperDB and MobSniperDB.showBanner == false then
         alertBanner:Hide()
@@ -1248,12 +1278,18 @@ function NS.ShowAlertBanner(mobName, npcID, unit, isObject)
         alertBanner.title:SetText("|cff44ffccOBJECT:|r |cffffffff" .. tostring(mobName) .. "|r")
         alertBanner.hint:SetText("|cffbbbbbb3D ground waypoint pinned — look for glowing outline|r")
         alertBanner.skull:SetTexture(ICON_OBJECT)
+        alertBanner.skull:SetTexCoord(0.07, 0.93, 0.07, 0.93)
         alertBanner.model:Hide()
         alertBanner.skull:Show()
     else
         alertBanner.title:SetText("|cff22ff77FOUND:|r |cffffffff" .. tostring(mobName) .. "|r")
-        alertBanner.hint:SetText("|cffbbbbbbClick SNIPE or press keybind to target & ping|r")
-        alertBanner.skull:SetTexture(ICON_SKULL)
+        alertBanner.hint:SetText(customHint or "|cffbbbbbbClick SNIPE or press keybind to target & ping|r")
+        if classFile and ApplyClassIcon(alertBanner.skull, classFile) then
+            -- Class icon fallback applied
+        else
+            alertBanner.skull:SetTexture(ICON_SKULL)
+            alertBanner.skull:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+        end
         local resolvedID = npcID or (NS.DB and NS.DB.GetMobNPCID(mobName))
         ApplyPortraitModel(alertBanner.model, alertBanner.skull, resolvedID, unit, 0.70, 1.05)
     end
@@ -1322,10 +1358,22 @@ function NS.UpdateButtonVisuals()
 
     if nearby or (flashTimer > 0 and flashMobName) then
         local mobName = nearby or flashMobName
-        btn.icon:SetTexture(ICON_SKULL)
+        if last and last.isPlayer and last.classFile and ApplyClassIcon(btn.icon, last.classFile) then
+            -- Class icon applied cleanly
+        else
+            btn.icon:SetTexture(ICON_SKULL)
+            btn.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+        end
         btn.status:SetText("|cff22ff77SPOTTED! CLICK TO TARGET|r")
         btn.mobText:SetText("|cffffffff" .. mobName .. "|r")
-        btn.hint:SetText(nearby and "|cff88ffaaMarked nearby - click or tap key|r" or "|cffffe066Alert triggered - click to target|r")
+        if last and last.isPlayer and last.name == mobName then
+            local clsInfo = last.classFile and PLAYER_CLASS_BY_FILE[last.classFile]
+            local cHex = clsInfo and clsInfo.hex or "|cffffffff"
+            local lvlTxt = (last.level == -1) and "??" or tostring(last.level or "?")
+            btn.hint:SetText(string.format("%sLv %s %s|r |cff88ffaa• click or tap key|r", cHex, lvlTxt, last.className or "Player"))
+        else
+            btn.hint:SetText(nearby and "|cff88ffaaMarked nearby - click or tap key|r" or "|cffffe066Alert triggered - click to target|r")
+        end
         btn:SetBackdropColor(0.04, 0.13, 0.07, 0.95)
         btn:SetBackdropBorderColor(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1.0)
         btn.accentBar:SetColorTexture(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1)
@@ -1334,10 +1382,32 @@ function NS.UpdateButtonVisuals()
     end
 
     btn.icon:SetTexture(ICON_SNIPER)
+    btn.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
     btn:SetBackdropColor(BG_MAIN[1], BG_MAIN[2], BG_MAIN[3], BG_MAIN[4])
     btn.accentBar:SetColorTexture(ar, ag, ab, 1)
 
     if count == 0 then
+        if NS.IsPlayerFilterActive and NS.IsPlayerFilterActive() then
+            local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+            local singleClass = nil
+            if pf and type(pf.classes) == "table" then
+                for k, v in pairs(pf.classes) do
+                    if v then
+                        if singleClass then singleClass = false; break else singleClass = k end
+                    end
+                end
+            end
+            if singleClass and singleClass ~= false then
+                ApplyClassIcon(btn.icon, singleClass)
+            end
+            local scanTag = MobSniperDB.autoScan and "|cff22ff77SCAN|r " or "|cff888888OFF|r "
+            btn.status:SetText(scanTag .. "|cffcccccc•|r |cff69ccf0PLAYERS|r")
+            btn.mobText:SetText("|cffffffff" .. (NS.GetPlayerFilterSummary and NS.GetPlayerFilterSummary() or "Player Radar") .. "|r")
+            btn.hint:SetText("|cff888888Scanning nearby  •  Right-click: menu|r")
+            btn:SetBackdropBorderColor(0.41, 0.80, 0.94, 0.85)
+            UpdateButtonPortrait(nil, nil, nil)
+            return
+        end
         btn.status:SetText("|cffccccccMobSniper|r")
         btn.mobText:SetText("|cff888888No mobs watched|r")
         btn.hint:SetText("|cff777777Right-click to search quests/mobs|r")
@@ -1347,7 +1417,8 @@ function NS.UpdateButtonVisuals()
     end
 
     local scanTag = MobSniperDB.autoScan and "|cff22ff77SCAN|r " or "|cff888888OFF|r "
-    btn.status:SetText(string.format("%s|cffcccccc•|r |cffffd100SNIPE (%d)|r", scanTag, count))
+    local plyTag = (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()) and " |cff69ccf0+PLY|r" or ""
+    btn.status:SetText(string.format("%s|cffcccccc•|r |cffffd100SNIPE (%d)|r%s", scanTag, count, plyTag))
 
     if last and last.name and NS.IsWatchedMob(last.name) then
         local who = last.source and (" (" .. last.source .. ")") or ""
@@ -1457,7 +1528,12 @@ local function CreateTargetButton()
         end
         if NS.lastSpottedMob then
             GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Last Spotted: " .. NS.lastSpottedMob.name .. " (" .. FormatAgo(NS.lastSpottedMob.time) .. ")", 0.2, 1, 0.4)
+            local detail = ""
+            if NS.lastSpottedMob.isPlayer then
+                local lvlTxt = (NS.lastSpottedMob.level == -1) and "??" or tostring(NS.lastSpottedMob.level or "?")
+                detail = " - Lv " .. lvlTxt .. " " .. (NS.lastSpottedMob.className or "Player")
+            end
+            GameTooltip:AddLine("Last Spotted: " .. NS.lastSpottedMob.name .. detail .. " (" .. FormatAgo(NS.lastSpottedMob.time) .. ")", 0.2, 1, 0.4)
         end
         local list = NS.GetWatchList()
         if #list > 0 then
@@ -1468,6 +1544,14 @@ local function CreateTargetButton()
             end
             if #list > 12 then
                 GameTooltip:AddLine(" ... +" .. (#list - 12) .. " more", 0.7, 0.7, 0.7)
+            end
+        end
+        if NS.IsPlayerFilterActive and NS.IsPlayerFilterActive() then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Player Radar: |cff22ff77ACTIVE|r", 0.41, 0.80, 0.94)
+            local rules = NS.GetActivePlayerRules and NS.GetActivePlayerRules() or {}
+            for _, entry in ipairs(rules) do
+                GameTooltip:AddLine(" - " .. (NS.FormatPlayerRule and NS.FormatPlayerRule(entry.rule) or ""), 1, 1, 1)
             end
         end
         GameTooltip:Show()
@@ -1852,7 +1936,18 @@ local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
 
             local function RunFav()
                 currentMode = item.favMode or "ALL"
-                if currentMode == "SAVED" then currentMode = "ALL" end
+                if playerFilterPanel and resultsScroll then
+        if currentMode == "PLAYERS" then
+            resultsScroll:Hide()
+            playerFilterPanel:Show()
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+            return
+        else
+            playerFilterPanel:Hide()
+            resultsScroll:Show()
+        end
+    end
+    if currentMode == "SAVED" then currentMode = "ALL" end
                 UpdateTabVisuals()
                 searchBox:SetText(item.favQuery or "")
                 NS.RefreshCurrentView()
@@ -2192,6 +2287,9 @@ local function RunSearch()
         end
         if query == "" then searchPlaceholder:Show() else searchPlaceholder:Hide() end
     end
+    if searchClearBtn then
+        if query == "" then searchClearBtn:Hide() else searchClearBtn:Show() end
+    end
     UpdateFavStarButton()
     if clearRecentBtn and tipText then
         if currentMode == "RECENT" then
@@ -2200,6 +2298,17 @@ local function RunSearch()
         else
             clearRecentBtn:Hide()
             tipText:Show()
+        end
+    end
+    if playerFilterPanel and resultsScroll then
+        if currentMode == "PLAYERS" then
+            resultsScroll:Hide()
+            playerFilterPanel:Show()
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+            return
+        else
+            playerFilterPanel:Hide()
+            resultsScroll:Show()
         end
     end
     if currentMode == "SAVED" then
@@ -2418,6 +2527,13 @@ function NS.RefreshWatchListUI()
 
     watchContent:SetHeight(math.max(1, #list * rowHeight))
     UpdateScrollModels(watchScroll, activeWatchModelRows)
+    if watchPlayerBox and watchPlayerBox.Refresh then
+        watchPlayerBox.Refresh()
+    end
+    if tabButtons and tabButtons["PLAYERS"] then
+        local active = NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()
+        tabButtons["PLAYERS"]:SetText(active and "|cff22ff77*|r |cff69ccf0Players|r" or "|cff69ccf0Players|r")
+    end
     -- If Watch List just resolved npcIDs (e.g. right after /reload), sync the floating minibar portrait too
     if NS.targetBtn and NS.targetBtn.icon and NS.targetBtn.icon:IsShown() and NS.targetBtn.model and not NS.targetBtn.model._msLoaded and #list > 0 then
         NS.UpdateButtonVisuals()
@@ -2610,12 +2726,35 @@ local function CreateMainFrame()
 
     searchBox = CreateFrame("EditBox", "MobSniperSearchBox", searchWrap)
     searchBox:SetPoint("TOPLEFT", searchWrap, "TOPLEFT", 8, 0)
-    searchBox:SetPoint("BOTTOMRIGHT", searchWrap, "BOTTOMRIGHT", -6, 0)
+    searchBox:SetPoint("BOTTOMRIGHT", searchWrap, "BOTTOMRIGHT", -26, 0)
     searchBox:SetFontObject("GameFontHighlightSmall")
     searchBox:SetAutoFocus(false)
 
     searchPlaceholder = searchBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     searchPlaceholder:SetPoint("LEFT", searchBox, "LEFT", 2, 0)
+
+    searchClearBtn = CreateFrame("Button", nil, searchWrap)
+    searchClearBtn:SetSize(20, 20)
+    searchClearBtn:SetPoint("RIGHT", searchWrap, "RIGHT", -3, 0)
+    searchClearBtn.text = searchClearBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    searchClearBtn.text:SetPoint("CENTER", 0, 0)
+    searchClearBtn.text:SetText("|cff888888x|r")
+    searchClearBtn:Hide()
+    searchClearBtn:SetScript("OnEnter", function(self)
+        self.text:SetText("|cffffffffx|r")
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Clear search", 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    searchClearBtn:SetScript("OnLeave", function(self)
+        self.text:SetText("|cff888888x|r")
+        GameTooltip:Hide()
+    end)
+    searchClearBtn:SetScript("OnClick", function()
+        searchBox:SetText("")
+        searchBox:ClearFocus()
+        RunSearch()
+    end)
 
     searchBox:SetScript("OnEditFocusGained", function()
         local r, g, b = GetAccentColor()
@@ -2627,6 +2766,9 @@ local function CreateMainFrame()
     searchBox:SetScript("OnTextChanged", function(self, userInput)
         local txt = self:GetText() or ""
         if txt == "" then searchPlaceholder:Show() else searchPlaceholder:Hide() end
+        if searchClearBtn then
+            if txt == "" then searchClearBtn:Hide() else searchClearBtn:Show() end
+        end
         if userInput then
             if currentMode == "SAVED" and txt ~= "" then
                 currentMode = "ALL"
@@ -2649,7 +2791,18 @@ local function CreateMainFrame()
         local searchMode = (currentMode == "SAVED" or currentMode == "RECENT") and "ALL" or currentMode
         NS.ToggleFavoriteSearch(searchBox:GetText() or "", searchMode)
         UpdateFavStarButton()
-        if currentMode == "SAVED" then RunSearch() end
+        if playerFilterPanel and resultsScroll then
+        if currentMode == "PLAYERS" then
+            resultsScroll:Hide()
+            playerFilterPanel:Show()
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+            return
+        else
+            playerFilterPanel:Hide()
+            resultsScroll:Show()
+        end
+    end
+    if currentMode == "SAVED" then RunSearch() end
     end)
     favSearchBtn:HookScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
@@ -2672,14 +2825,15 @@ local function CreateMainFrame()
 
     -- Mode filter tabs
     local modes = {
-        { key = "ALL",    label = "All",       w = 38 },
-        { key = "ACTIVE", label = "My Quests", w = 72 },
-        { key = "QUEST",  label = "Quest",     w = 50 },
-        { key = "ITEM",   label = "Drop",      w = 46 },
-        { key = "MOB",    label = "Mob",       w = 44 },
-        { key = "OBJECT", label = "|cff44ffccObject|r", w = 54 },
-        { key = "RECENT", label = "|cff22ff77Recent|r", w = 54 },
-        { key = "SAVED",  label = "|cffffd100Saved *|r", w = 62 },
+        { key = "ALL",     label = "All",       w = 34 },
+        { key = "ACTIVE",  label = "My Quests", w = 68 },
+        { key = "QUEST",   label = "Quest",     w = 46 },
+        { key = "ITEM",    label = "Drop",      w = 42 },
+        { key = "MOB",     label = "Mob",       w = 40 },
+        { key = "OBJECT",  label = "|cff44ffccObject|r", w = 50 },
+        { key = "PLAYERS", label = "|cff69ccf0Players|r", w = 54 },
+        { key = "RECENT",  label = "|cff22ff77Recent|r", w = 50 },
+        { key = "SAVED",   label = "|cffffd100Saved *|r", w = 58 },
     }
     local prevTab
     for _, m in ipairs(modes) do
@@ -2728,6 +2882,308 @@ local function CreateMainFrame()
     resultsContent:SetSize(468, 1)
     resultsScroll:SetScrollChild(resultsContent)
 
+    -- Players Radar Filter Panel (shown when Players tab is selected)
+    playerFilterPanel = CreateFrame("Frame", nil, resultsPanel)
+    playerFilterPanel:SetPoint("TOPLEFT", resultsPanel, "TOPLEFT", 12, -10)
+    playerFilterPanel:SetPoint("BOTTOMRIGHT", resultsPanel, "BOTTOMRIGHT", -12, 10)
+    playerFilterPanel:Hide()
+
+    local pfEnableCB = CreateFlatCheckbox(playerFilterPanel, 16)
+    pfEnableCB:SetPoint("TOPLEFT", playerFilterPanel, "TOPLEFT", 0, -2)
+    local pfEnableLbl = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    pfEnableLbl:SetPoint("LEFT", pfEnableCB, "RIGHT", 6, 0)
+    pfEnableLbl:SetText("Enable Player Class & Level Radar")
+    pfEnableCB:SetScript("OnClick", function(self)
+        local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+        if not pf then return end
+        pf.enabled = not pf.enabled
+        self:SetChecked(pf.enabled)
+        if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+        if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+    end)
+
+    local pfStatus = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    pfStatus:SetPoint("TOPRIGHT", playerFilterPanel, "TOPRIGHT", 0, -5)
+    pfStatus:SetJustifyH("RIGHT")
+
+    local pfClassHdr = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    pfClassHdr:SetPoint("TOPLEFT", pfEnableCB, "BOTTOMLEFT", 0, -14)
+    pfClassHdr:SetText("|cffddddddTarget Classes|r")
+
+    local pfAllBtn = CreateFlatButton(playerFilterPanel, 42, 20, "All")
+    pfAllBtn:SetPoint("RIGHT", playerFilterPanel, "RIGHT", -48, 0)
+    pfAllBtn:SetPoint("TOP", pfClassHdr, "TOP", 0, 3)
+
+    local pfNoneBtn = CreateFlatButton(playerFilterPanel, 44, 20, "None")
+    pfNoneBtn:SetPoint("LEFT", pfAllBtn, "RIGHT", 4, 0)
+
+    local pfClassBtns = {}
+    for idx, cls in ipairs(PLAYER_CLASSES) do
+        local col = (idx - 1) % 3
+        local rowIdx = math.floor((idx - 1) / 3)
+        local cb = CreateFlatButton(playerFilterPanel, 152, 30, "")
+        cb:SetPoint("TOPLEFT", pfClassHdr, "BOTTOMLEFT", col * 160, -8 - rowIdx * 36)
+
+        local icon = cb:CreateTexture(nil, "ARTWORK")
+        icon:SetSize(20, 20)
+        icon:SetPoint("LEFT", cb, "LEFT", 7, 0)
+        ApplyClassIcon(icon, cls.file)
+        cb.classIcon = icon
+
+        cb.text:ClearAllPoints()
+        cb.text:SetPoint("LEFT", icon, "RIGHT", 7, 0)
+        cb.text:SetPoint("RIGHT", cb, "RIGHT", -6, 0)
+        cb.text:SetJustifyH("LEFT")
+        cb.text:SetText(cls.hex .. cls.name .. "|r")
+
+        cb:SetScript("OnClick", function()
+            local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+            if not pf then return end
+            pf.classes[cls.file] = not pf.classes[cls.file]
+            if pf.classes[cls.file] then
+                pf.enabled = true
+            end
+            if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+        end)
+        pfClassBtns[cls.file] = cb
+    end
+
+    pfAllBtn:SetScript("OnClick", function()
+        local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+        if not pf then return end
+        for _, cls in ipairs(PLAYER_CLASSES) do pf.classes[cls.file] = true end
+        pf.enabled = true
+        if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+        if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+    end)
+    pfNoneBtn:SetScript("OnClick", function()
+        local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+        if not pf then return end
+        wipe(pf.classes)
+        if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+        if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+    end)
+
+    local pfLevelHdr = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    pfLevelHdr:SetPoint("TOPLEFT", pfClassHdr, "BOTTOMLEFT", 0, -124)
+    pfLevelHdr:SetText("|cffddddddLevel Filter|r")
+
+    local minLbl = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    minLbl:SetPoint("TOPLEFT", pfLevelHdr, "BOTTOMLEFT", 0, -11)
+    minLbl:SetText("Min Lv:")
+
+    local minWrap = CreateFrame("Frame", nil, playerFilterPanel, "BackdropTemplate")
+    minWrap:SetSize(44, 24)
+    minWrap:SetPoint("LEFT", minLbl, "RIGHT", 6, 0)
+    SetFlatBackdrop(minWrap, BG_INPUT, BORDER_SOFT)
+    local minBox = CreateFrame("EditBox", nil, minWrap)
+    minBox:SetAllPoints(minWrap)
+    minBox:SetFontObject("GameFontHighlightSmall")
+    minBox:SetJustifyH("CENTER")
+    minBox:SetNumeric(true)
+    minBox:SetMaxLetters(2)
+    minBox:SetAutoFocus(false)
+
+    local maxLbl = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    maxLbl:SetPoint("LEFT", minWrap, "RIGHT", 10, 0)
+    maxLbl:SetText("Max Lv:")
+
+    local maxWrap = CreateFrame("Frame", nil, playerFilterPanel, "BackdropTemplate")
+    maxWrap:SetSize(44, 24)
+    maxWrap:SetPoint("LEFT", maxLbl, "RIGHT", 6, 0)
+    SetFlatBackdrop(maxWrap, BG_INPUT, BORDER_SOFT)
+    local maxBox = CreateFrame("EditBox", nil, maxWrap)
+    maxBox:SetAllPoints(maxWrap)
+    maxBox:SetFontObject("GameFontHighlightSmall")
+    maxBox:SetJustifyH("CENTER")
+    maxBox:SetNumeric(true)
+    maxBox:SetMaxLetters(2)
+    maxBox:SetAutoFocus(false)
+
+    local function CommitLevels()
+        local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+        if not pf then return end
+        local lo = math.max(1, math.min(60, tonumber(minBox:GetText()) or 1))
+        local hi = math.max(lo, math.min(60, tonumber(maxBox:GetText()) or 60))
+        pf.minLevel, pf.maxLevel = lo, hi
+        if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+        if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+    end
+    minBox:SetScript("OnEnterPressed", function(self) self:ClearFocus(); CommitLevels() end)
+    minBox:SetScript("OnEditFocusLost", CommitLevels)
+    maxBox:SetScript("OnEnterPressed", function(self) self:ClearFocus(); CommitLevels() end)
+    maxBox:SetScript("OnEditFocusLost", CommitLevels)
+
+    local lvlPresets = {
+        { label = "Any", lo = 1, hi = 60, w = 38 },
+        { label = "20+", lo = 20, hi = 60, w = 38 },
+        { label = "40+", lo = 40, hi = 60, w = 38 },
+        { label = "50+", lo = 50, hi = 60, w = 38 },
+        { label = "60",  lo = 60, hi = 60, w = 34 },
+    }
+    local pfPresetBtns = {}
+    local prevPreset = maxWrap
+    for _, pr in ipairs(lvlPresets) do
+        local pb = CreateFlatButton(playerFilterPanel, pr.w, 24, pr.label)
+        pb:SetPoint("LEFT", prevPreset, "RIGHT", prevPreset == maxWrap and 12 or 4, 0)
+        pb:SetScript("OnClick", function()
+            local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+            if not pf then return end
+            pf.minLevel, pf.maxLevel = pr.lo, pr.hi
+            if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+        end)
+        pfPresetBtns[#pfPresetBtns + 1] = { btn = pb, lo = pr.lo, hi = pr.hi }
+        prevPreset = pb
+    end
+
+    local pfFacHdr = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    pfFacHdr:SetPoint("TOPLEFT", minLbl, "BOTTOMLEFT", 0, -22)
+    pfFacHdr:SetText("|cffddddddPlayer Side|r")
+
+    local facOpts = {
+        { key = "ALL",      label = "All Players", w = 96 },
+        { key = "FRIENDLY", label = "|cff44ff88Friendly|r", w = 86 },
+        { key = "ENEMY",    label = "|cffff5555Enemy|r", w = 80 },
+    }
+    local pfFacBtns = {}
+    local prevFac
+    for _, fo in ipairs(facOpts) do
+        local fb = CreateFlatButton(playerFilterPanel, fo.w, 24, fo.label)
+        if not prevFac then
+            fb:SetPoint("TOPLEFT", pfFacHdr, "BOTTOMLEFT", 0, -8)
+        else
+            fb:SetPoint("LEFT", prevFac, "RIGHT", 6, 0)
+        end
+        fb:SetScript("OnClick", function()
+            local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+            if not pf then return end
+            pf.faction = fo.key
+            if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+        end)
+        pfFacBtns[fo.key] = fb
+        prevFac = fb
+    end
+
+    local addComboBtn = CreateFlatButton(playerFilterPanel, 108, 24, "|cff22ff77+ Add Combo|r")
+    addComboBtn:SetPoint("RIGHT", playerFilterPanel, "RIGHT", 0, 0)
+    addComboBtn:SetPoint("TOP", pfFacBtns["ALL"], "TOP", 0, 0)
+    addComboBtn:SetScript("OnClick", function()
+        CommitLevels()
+        if NS.AddPlayerFilterRule and NS.AddPlayerFilterRule() then
+            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+        end
+    end)
+    addComboBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Add Combination", 0.2, 1, 0.5)
+        GameTooltip:AddLine("Locks this Class + Level + Side combo into your active list so you can add another different combo (e.g. Friendly Mage 40+ AND Enemy Rogue 50+).", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    addComboBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+
+    local pfRulesHdr = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    pfRulesHdr:SetPoint("TOPLEFT", pfFacHdr, "BOTTOMLEFT", 0, -40)
+    pfRulesHdr:SetText("|cffddddddSaved Combos (0)|r")
+
+    local pfRuleRows = {}
+    for rIdx = 1, 4 do
+        local rr = CreateFrame("Frame", nil, playerFilterPanel, "BackdropTemplate")
+        rr:SetHeight(24)
+        rr:SetPoint("TOPLEFT", pfRulesHdr, "BOTTOMLEFT", 0, -6 - (rIdx - 1) * 26)
+        rr:SetPoint("RIGHT", playerFilterPanel, "RIGHT", 0, 0)
+        SetFlatBackdrop(rr, BG_ROW, BORDER_DIM)
+
+        rr.icons = {}
+        for icIdx = 1, 4 do
+            local ic = rr:CreateTexture(nil, "ARTWORK")
+            ic:SetSize(16, 16)
+            ic:SetPoint("LEFT", rr, "LEFT", 6 + (icIdx - 1) * 18, 0)
+            ic:Hide()
+            rr.icons[icIdx] = ic
+        end
+
+        rr.label = rr:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rr.label:SetPoint("LEFT", rr, "LEFT", 82, 0)
+        rr.label:SetPoint("RIGHT", rr, "RIGHT", -28, 0)
+        rr.label:SetJustifyH("LEFT")
+        rr.label:SetWordWrap(false)
+
+        rr.del = CreateFlatButton(rr, 18, 18, "x")
+        rr.del:SetPoint("RIGHT", rr, "RIGHT", -4, 0)
+        rr:Hide()
+        pfRuleRows[rIdx] = rr
+    end
+
+    local pfHelp = playerFilterPanel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    pfHelp:SetPoint("TOPLEFT", pfRulesHdr, "BOTTOMLEFT", 0, -8)
+    pfHelp:SetPoint("RIGHT", playerFilterPanel, "RIGHT", 0, 0)
+    pfHelp:SetJustifyH("LEFT")
+    pfHelp:SetWordWrap(true)
+    pfHelp:SetText("Tip: Pick classes, level & side above — it scans live immediately, or click '+ Add Combo' to stack multiple combinations at once (e.g. Friendly Mage 40+ AND Enemy Rogue 50+).")
+
+    playerFilterPanel.Refresh = function()
+        local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+        if not pf then return end
+        pfEnableCB:SetChecked(pf.enabled and true or false)
+        if NS.IsPlayerFilterActive and NS.IsPlayerFilterActive() then
+            pfStatus:SetText("|cff22ff77ACTIVE:|r " .. (NS.GetPlayerFilterSummary and NS.GetPlayerFilterSummary() or ""))
+        else
+            pfStatus:SetText("|cff888888Inactive|r")
+        end
+        for _, cls in ipairs(PLAYER_CLASSES) do
+            local btn = pfClassBtns[cls.file]
+            if btn then
+                local on = pf.classes[cls.file] and true or false
+                btn:SetSelected(on)
+                btn.classIcon:SetAlpha(on and 1.0 or 0.45)
+            end
+        end
+        if not minBox:HasFocus() then minBox:SetText(tostring(pf.minLevel or 1)) end
+        if not maxBox:HasFocus() then maxBox:SetText(tostring(pf.maxLevel or 60)) end
+        for _, pr in ipairs(pfPresetBtns) do
+            pr.btn:SetSelected(pf.minLevel == pr.lo and pf.maxLevel == pr.hi)
+        end
+        for k, fb in pairs(pfFacBtns) do
+            fb:SetSelected((pf.faction or "ALL") == k)
+        end
+        local rules = type(pf.rules) == "table" and pf.rules or {}
+        pfRulesHdr:SetText(string.format("|cffddddddSaved Combos (%d)|r", #rules))
+        if #rules == 0 then
+            pfHelp:Show()
+            for _, rr in ipairs(pfRuleRows) do rr:Hide() end
+        else
+            pfHelp:Hide()
+            for rIdx, rr in ipairs(pfRuleRows) do
+                local rule = rules[rIdx]
+                if rule then
+                    local icCount = 0
+                    for _, cls in ipairs(PLAYER_CLASSES) do
+                        if rule.classes and rule.classes[cls.file] and icCount < #rr.icons then
+                            icCount = icCount + 1
+                            ApplyClassIcon(rr.icons[icCount], cls.file)
+                            rr.icons[icCount]:Show()
+                        end
+                    end
+                    for j = icCount + 1, #rr.icons do rr.icons[j]:Hide() end
+                    rr.label:ClearAllPoints()
+                    rr.label:SetPoint("LEFT", rr, "LEFT", 10 + icCount * 18, 0)
+                    rr.label:SetPoint("RIGHT", rr, "RIGHT", -28, 0)
+                    rr.label:SetText(NS.FormatPlayerRule and NS.FormatPlayerRule(rule) or "")
+                    rr.del:SetScript("OnClick", function()
+                        if NS.RemovePlayerFilterRule then NS.RemovePlayerFilterRule(rIdx) end
+                        if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+                    end)
+                    rr:Show()
+                else
+                    rr:Hide()
+                end
+            end
+        end
+    end
+
     -- Right watch list panel
     local watchPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
     watchPanel:SetPoint("TOPLEFT", resultsPanel, "TOPRIGHT", 8, 0)
@@ -2762,6 +3218,100 @@ local function CreateMainFrame()
     watchContent = CreateFrame("Frame", nil, watchScroll)
     watchContent:SetSize(214, 1)
     watchScroll:SetScrollChild(watchContent)
+
+    -- Docked bottom Player Radar indicator inside Watch List panel (visible whenever Player Radar is active)
+    watchPlayerBox = CreateFrame("Button", nil, watchPanel, "BackdropTemplate")
+    watchPlayerBox:SetPoint("BOTTOMLEFT", watchPanel, "BOTTOMLEFT", 6, 6)
+    watchPlayerBox:SetPoint("BOTTOMRIGHT", watchPanel, "BOTTOMRIGHT", -6, 6)
+    watchPlayerBox:SetHeight(66)
+    SetFlatBackdrop(watchPlayerBox, { 0.05, 0.09, 0.13, 0.95 }, { 0.25, 0.65, 0.85, 0.85 })
+    watchPlayerBox:Hide()
+
+    local wpTitle = watchPlayerBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    wpTitle:SetPoint("TOPLEFT", watchPlayerBox, "TOPLEFT", 8, -7)
+    wpTitle:SetText("|cff22ff77*|r |cff69ccf0Player Radar|r")
+
+    local wpOffBtn = CreateFlatButton(watchPlayerBox, 18, 18, "x")
+    wpOffBtn:SetPoint("TOPRIGHT", watchPlayerBox, "TOPRIGHT", -5, -5)
+    wpOffBtn:SetScript("OnClick", function()
+        local pf = NS.GetPlayerFilter and NS.GetPlayerFilter()
+        if pf then
+            pf.enabled = false
+            if NS.NotifyPlayerFilterChanged then NS.NotifyPlayerFilterChanged() end
+            if playerFilterPanel and playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
+        end
+    end)
+    wpOffBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Disable Player Radar", 1, 0.6, 0.2)
+        GameTooltip:Show()
+    end)
+    wpOffBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+
+    local wpIcons = {}
+    for i = 1, #PLAYER_CLASSES do
+        local ic = watchPlayerBox:CreateTexture(nil, "ARTWORK")
+        ic:SetSize(18, 18)
+        ic:SetPoint("TOPLEFT", watchPlayerBox, "TOPLEFT", 8 + (i - 1) * 21, -24)
+        ic:Hide()
+        wpIcons[i] = ic
+    end
+
+    local wpSummary = watchPlayerBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    wpSummary:SetPoint("BOTTOMLEFT", watchPlayerBox, "BOTTOMLEFT", 8, 6)
+    wpSummary:SetPoint("BOTTOMRIGHT", watchPlayerBox, "BOTTOMRIGHT", -8, 6)
+    wpSummary:SetJustifyH("LEFT")
+    wpSummary:SetWordWrap(false)
+
+    watchPlayerBox:SetScript("OnClick", function()
+        currentMode = "PLAYERS"
+        UpdateTabVisuals()
+        RunSearch()
+    end)
+    watchPlayerBox:SetScript("OnEnter", function(self)
+        self:SetBackdropBorderColor(0.41, 0.80, 0.94, 1)
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        GameTooltip:AddLine("Player Class & Level Radar (Active)", 0.41, 0.80, 0.94)
+        for _, entry in ipairs(NS.GetActivePlayerRules and NS.GetActivePlayerRules() or {}) do
+            GameTooltip:AddLine(" • " .. (NS.FormatPlayerRule and NS.FormatPlayerRule(entry.rule) or ""), 1, 1, 1)
+        end
+        GameTooltip:AddLine("Click to edit combos • Click 'x' to disable", 0.7, 0.7, 0.7)
+        GameTooltip:Show()
+    end)
+    watchPlayerBox:SetScript("OnLeave", function(self)
+        self:SetBackdropBorderColor(0.25, 0.65, 0.85, 0.85)
+        GameTooltip:Hide()
+    end)
+
+    watchPlayerBox.Refresh = function()
+        local active = NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()
+        watchScroll:ClearAllPoints()
+        watchScroll:SetPoint("TOPLEFT", watchPanel, "TOPLEFT", 6, -30)
+        if active then
+            watchScroll:SetPoint("BOTTOMRIGHT", watchPanel, "BOTTOMRIGHT", -24, 78)
+            local activeClasses = {}
+            for _, entry in ipairs(NS.GetActivePlayerRules and NS.GetActivePlayerRules() or {}) do
+                for k, v in pairs(entry.rule and entry.rule.classes or {}) do
+                    if v then activeClasses[k] = true end
+                end
+            end
+            local idx = 0
+            for _, cls in ipairs(PLAYER_CLASSES) do
+                if activeClasses[cls.file] then
+                    idx = idx + 1
+                    ApplyClassIcon(wpIcons[idx], cls.file)
+                    wpIcons[idx]:Show()
+                end
+            end
+            for i = idx + 1, #wpIcons do wpIcons[i]:Hide() end
+            wpSummary:SetText("|cffdddddd" .. (NS.GetPlayerFilterSummary and NS.GetPlayerFilterSummary() or "") .. "|r")
+            watchPlayerBox:Show()
+        else
+            watchScroll:SetPoint("BOTTOMRIGHT", watchPanel, "BOTTOMRIGHT", -24, 6)
+            watchPlayerBox:Hide()
+        end
+    end
+    watchPlayerBox.Refresh()
 
     -- Bottom options row 1 (Detection, Alerts & Map — evenly aligned 6-column grid with full hover tooltips)
     local COL_W = 126
@@ -2964,7 +3514,13 @@ local function ExtractContextName(ownerRegion, contextData, tag)
     end
 
     local ctxName = contextData and SafeMenuString(contextData.name)
-    if ctxName then return ctxName end
+    if ctxName then
+        local ctxServer = SafeMenuString(contextData.server)
+        if ctxServer and not string.find(ctxName, " ", 1, true) then
+            return ctxName .. " " .. ctxServer
+        end
+        return ctxName
+    end
     return nil
 end
 
@@ -3096,9 +3652,27 @@ local function HookEllesmereQuestMenu()
     end
 end
 
+local function ExtractMenuTitle(rootDescription)
+    if not rootDescription or not rootDescription.EnumerateElementDescriptions or not (MenuUtil and MenuUtil.GetElementText) then
+        return nil
+    end
+    for _, desc in rootDescription:EnumerateElementDescriptions() do
+        local txt = SafeMenuString(MenuUtil.GetElementText(desc))
+        if txt then return txt end
+        break
+    end
+    return nil
+end
+
 local function RegisterLegacyUnitMenus()
     local menuTags = {
         "MENU_UNIT_TARGET",
+        "MENU_UNIT_ENEMY_NPC",
+        "MENU_UNIT_NEUTRAL_NPC",
+        "MENU_UNIT_FRIENDLY_NPC",
+        "MENU_UNIT_NPC",
+        "MENU_UNIT_TARGET_NPC",
+        "MENU_UNIT_OTHER",
         "MENU_UNIT_ENEMY_PLAYER",
         "MENU_UNIT_PLAYER",
         "MENU_UNIT_PARTY",
@@ -3117,36 +3691,69 @@ local function RegisterLegacyUnitMenus()
     }
 
     local seenTags = {}
-    for _, tag in ipairs(menuTags) do
+    local function RegisterUnitTag(tag)
+        if type(tag) ~= "string" or tag == "" or seenTags[tag] then return end
         seenTags[tag] = true
+        Menu.ModifyMenu(tag, function(ownerRegion, rootDescription, contextData)
+            if InCombatLockdown and InCombatLockdown() then return end
+            local ok, name = pcall(ExtractContextName, ownerRegion, contextData, tag)
+            name = ok and name or nil
+            if not name then
+                local okT, title = pcall(ExtractMenuTitle, rootDescription)
+                if okT and title then name = title end
+            end
+            local isTargetOrFocus = (tag == "MENU_UNIT_TARGET" or tag == "MENU_UNIT_FOCUS")
+            if not name and not isTargetOrFocus then return end
+
+            rootDescription:CreateDivider()
+            rootDescription:CreateTitle("MobSniper")
+            rootDescription:CreateButton("Copy Name", function()
+                local targetName = name
+                if not targetName then
+                    local ok2, resolved = pcall(ExtractContextName, ownerRegion, contextData, tag)
+                    targetName = ok2 and resolved or nil
+                end
+                if targetName then
+                    ShowCopyName(targetName, false)
+                elseif NS.OpenTargetActions then
+                    NS.OpenTargetActions()
+                end
+            end)
+            local label = (name and NS.IsWatchedMob(name)) and "Remove from MobSniper" or "Add to MobSniper"
+            rootDescription:CreateButton(label, function()
+                local targetName = name
+                if not targetName then
+                    local ok2, resolved = pcall(ExtractContextName, ownerRegion, contextData, tag)
+                    targetName = ok2 and resolved or nil
+                end
+                if targetName then
+                    NS.ToggleMob(targetName)
+                elseif NS.OpenTargetActions then
+                    NS.OpenTargetActions()
+                end
+            end)
+        end)
+    end
+
+    for _, tag in ipairs(menuTags) do
+        RegisterUnitTag(tag)
     end
 
     -- Also hook any additional UnitPopup menu tags registered by the client.
     if UnitPopupManager and type(UnitPopupManager.menus) == "table" then
         for which in pairs(UnitPopupManager.menus) do
             if type(which) == "string" and which ~= "" then
-                local tag = "MENU_UNIT_" .. which
-                if not seenTags[tag] then
-                    seenTags[tag] = true
-                    menuTags[#menuTags + 1] = tag
-                end
+                RegisterUnitTag("MENU_UNIT_" .. which)
             end
         end
     end
 
-    for _, tag in ipairs(menuTags) do
-        Menu.ModifyMenu(tag, function(ownerRegion, rootDescription, contextData)
-            if InCombatLockdown and InCombatLockdown() then return end
-            local ok, name = pcall(ExtractContextName, ownerRegion, contextData, tag)
-            if not ok or not name then return end
-
-            rootDescription:CreateDivider()
-            rootDescription:CreateTitle("MobSniper")
-            rootDescription:CreateButton("Copy Name", function() ShowCopyName(name, false) end)
-            local label = NS.IsWatchedMob(name) and "Remove from MobSniper" or "Add to MobSniper"
-            rootDescription:CreateButton(label, function()
-                NS.ToggleMob(name)
-            end)
+    -- Catch any dynamically-opened UnitPopup tag that wasn't registered at login time.
+    if hooksecurefunc and type(UnitPopup_OpenMenu) == "function" then
+        hooksecurefunc("UnitPopup_OpenMenu", function(which)
+            if type(which) == "string" and which ~= "" then
+                RegisterUnitTag("MENU_UNIT_" .. which)
+            end
         end)
     end
 end

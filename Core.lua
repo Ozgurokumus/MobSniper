@@ -187,6 +187,15 @@ local function InitDB()
         MobSniperDB.npcIDs = {}
     end
     if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    if type(MobSniperDB.playerFilter) ~= "table" then
+        MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
+    else
+        if type(MobSniperDB.playerFilter.classes) ~= "table" then MobSniperDB.playerFilter.classes = {} end
+        if type(MobSniperDB.playerFilter.minLevel) ~= "number" then MobSniperDB.playerFilter.minLevel = 1 end
+        if type(MobSniperDB.playerFilter.maxLevel) ~= "number" then MobSniperDB.playerFilter.maxLevel = 60 end
+        if type(MobSniperDB.playerFilter.faction) ~= "string" then MobSniperDB.playerFilter.faction = "ALL" end
+        if type(MobSniperDB.playerFilter.rules) ~= "table" then MobSniperDB.playerFilter.rules = {} end
+    end
     if MobSniperDB.showBanner == nil then
         MobSniperDB.showBanner = true
     end
@@ -298,9 +307,124 @@ function NS.GetWatchList()
     return MobSniperDB.watchList
 end
 
+local CLASS_ORDER = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
+local CLASS_DISPLAY = {
+    WARRIOR = "Warrior", PALADIN = "Paladin", HUNTER = "Hunter", ROGUE = "Rogue",
+    PRIEST = "Priest", SHAMAN = "Shaman", MAGE = "Mage", WARLOCK = "Warlock", DRUID = "Druid",
+}
+local CLASS_HEX = {
+    WARRIOR = "|cffc79c6e", PALADIN = "|cfff58cba", HUNTER = "|cffabd473", ROGUE = "|cfffff569",
+    PRIEST = "|cffffffff", SHAMAN = "|cff0070de", MAGE = "|cff69ccf0", WARLOCK = "|cff9482c9", DRUID = "|cffff7d0a",
+}
+
+function NS.GetPlayerFilter()
+    if not MobSniperDB then return nil end
+    if type(MobSniperDB.playerFilter) ~= "table" then
+        MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
+    end
+    if type(MobSniperDB.playerFilter.classes) ~= "table" then MobSniperDB.playerFilter.classes = {} end
+    if type(MobSniperDB.playerFilter.rules) ~= "table" then MobSniperDB.playerFilter.rules = {} end
+    return MobSniperDB.playerFilter
+end
+
+local function HasAnyClass(classes)
+    if type(classes) ~= "table" then return false end
+    for _, v in pairs(classes) do
+        if v then return true end
+    end
+    return false
+end
+
+function NS.FormatPlayerRule(rule)
+    if type(rule) ~= "table" or type(rule.classes) ~= "table" then return "" end
+    local picked = {}
+    for _, c in ipairs(CLASS_ORDER) do
+        if rule.classes[c] then picked[#picked + 1] = CLASS_DISPLAY[c] or c end
+    end
+    if #picked == 0 then return "No classes" end
+    local clsStr = #picked <= 2 and table.concat(picked, ", ") or (#picked == #CLASS_ORDER and "All Classes" or (#picked .. " classes"))
+    local minL = math.max(1, math.min(60, math.floor(tonumber(rule.minLevel) or 1)))
+    local maxL = math.max(minL, math.min(60, math.floor(tonumber(rule.maxLevel) or 60)))
+    local lvlStr = (minL == 1 and maxL == 60) and "Any Lv"
+        or (maxL == 60 and ("Lv " .. minL .. "+"))
+        or (minL == maxL and ("Lv " .. minL))
+        or ("Lv " .. minL .. "-" .. maxL)
+    local facStr = rule.faction == "FRIENDLY" and ", Friendly" or (rule.faction == "ENEMY" and ", Enemy" or "")
+    return clsStr .. " (" .. lvlStr .. facStr .. ")"
+end
+
+function NS.GetActivePlayerRules()
+    local pf = NS.GetPlayerFilter()
+    if not pf then return {} end
+    local out = {}
+    for i, r in ipairs(pf.rules) do
+        if HasAnyClass(r.classes) then
+            out[#out + 1] = { rule = r, savedIdx = i }
+        end
+    end
+    if HasAnyClass(pf.classes) then
+        out[#out + 1] = { rule = pf, savedIdx = nil }
+    end
+    return out
+end
+
+function NS.AddPlayerFilterRule()
+    local pf = NS.GetPlayerFilter()
+    if not pf or not HasAnyClass(pf.classes) then
+        Print("Select at least one class first before adding a combo.")
+        return false
+    end
+    local copyClasses = {}
+    for k, v in pairs(pf.classes) do
+        if v then copyClasses[k] = true end
+    end
+    local minL = math.max(1, math.min(60, math.floor(tonumber(pf.minLevel) or 1)))
+    local maxL = math.max(minL, math.min(60, math.floor(tonumber(pf.maxLevel) or 60)))
+    table.insert(pf.rules, {
+        classes = copyClasses,
+        minLevel = minL,
+        maxLevel = maxL,
+        faction = pf.faction or "ALL",
+    })
+    pf.enabled = true
+    wipe(pf.classes)
+    NS.NotifyPlayerFilterChanged()
+    return true
+end
+
+function NS.RemovePlayerFilterRule(idx)
+    local pf = NS.GetPlayerFilter()
+    if not pf or not idx or not pf.rules[idx] then return end
+    table.remove(pf.rules, idx)
+    NS.NotifyPlayerFilterChanged()
+end
+
+function NS.IsPlayerFilterActive()
+    local pf = NS.GetPlayerFilter()
+    if not pf or not pf.enabled then return false end
+    return #NS.GetActivePlayerRules() > 0
+end
+
+function NS.GetPlayerFilterSummary()
+    local active = NS.GetActivePlayerRules()
+    if #active == 0 then return "No classes selected" end
+    if #active == 1 then return NS.FormatPlayerRule(active[1].rule) end
+    return string.format("%d combos (%s + %d more)", #active, NS.FormatPlayerRule(active[1].rule), #active - 1)
+end
+
+function NS.NotifyPlayerFilterChanged()
+    NS.UpdateSecureButton()
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+    if NS.ScanNearbyUnits then NS.ScanNearbyUnits() end
+end
+
 function NS.BuildMacroText()
     local list = MobSniperDB.watchList
-    if not list or #list == 0 then
+    local hasWatch = type(list) == "table" and #list > 0
+    local spotted = NS.currentNearbyMob or (NS.lastSpottedMob and NS.lastSpottedMob.name)
+    local spottedIsPlayer = NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.lastSpottedMob.name == spotted
+    if not hasWatch and not spottedIsPlayer then
         return ""
     end
 
@@ -320,17 +444,24 @@ function NS.BuildMacroText()
         end
     end
 
-    -- Prioritize whatever was spotted first (if still in Watch List and targetable), then follow Watch List order
+    -- Prioritize whatever was spotted first (watched mob OR matched player), then follow Watch List order
     -- Skip ground objects (WoW engine cannot /tar GameObjects) so they never waste macro budget
     local ordered = {}
-    local spotted = NS.currentNearbyMob or (NS.lastSpottedMob and NS.lastSpottedMob.name)
-    local spottedLower = (spotted and NS.IsWatchedMob(spotted) and not NS.IsObjectTarget(spotted)) and string.lower(spotted) or nil
-    if spottedLower then
-        ordered[#ordered + 1] = watchLookup[spottedLower]
+    local spottedLower = nil
+    if spotted and spotted ~= "" then
+        if spottedIsPlayer and NS.IsPlayerFilterActive() then
+            ordered[#ordered + 1] = spotted
+            spottedLower = string.lower(spotted)
+        elseif NS.IsWatchedMob(spotted) and not NS.IsObjectTarget(spotted) then
+            spottedLower = string.lower(spotted)
+            ordered[#ordered + 1] = watchLookup[spottedLower]
+        end
     end
-    for _, mobName in ipairs(list) do
-        if not NS.IsObjectTarget(mobName) and (not spottedLower or string.lower(mobName) ~= spottedLower) then
-            ordered[#ordered + 1] = mobName
+    if hasWatch then
+        for _, mobName in ipairs(list) do
+            if not NS.IsObjectTarget(mobName) and (not spottedLower or string.lower(mobName) ~= spottedLower) then
+                ordered[#ordered + 1] = mobName
+            end
         end
     end
 
@@ -545,6 +676,15 @@ local function RememberWatchQuest(lower, quest)
     if type(questID) ~= "number" or questID <= 0 or type(lower) ~= "string" then return end
     if not MobSniperDB then return end
     if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    if type(MobSniperDB.playerFilter) ~= "table" then
+        MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
+    else
+        if type(MobSniperDB.playerFilter.classes) ~= "table" then MobSniperDB.playerFilter.classes = {} end
+        if type(MobSniperDB.playerFilter.minLevel) ~= "number" then MobSniperDB.playerFilter.minLevel = 1 end
+        if type(MobSniperDB.playerFilter.maxLevel) ~= "number" then MobSniperDB.playerFilter.maxLevel = 60 end
+        if type(MobSniperDB.playerFilter.faction) ~= "string" then MobSniperDB.playerFilter.faction = "ALL" end
+        if type(MobSniperDB.playerFilter.rules) ~= "table" then MobSniperDB.playerFilter.rules = {} end
+    end
     local sources = MobSniperDB.watchQuests[lower] or {}
     sources[questID] = quest.questTitle or quest.title or sources[questID] or ("Quest #" .. questID)
     MobSniperDB.watchQuests[lower] = sources
@@ -793,13 +933,24 @@ end
 
 local function GetBestUnitName(unit)
     if not SafeUnitExists(unit) then return nil end
-    local name = SafeString(UnitName(unit))
+    local rawName, rawSecond = UnitName(unit)
+    local name = SafeString(rawName)
     if not name or name == "" then return nil end
-    if SafeBool(UnitIsPlayer(unit), false) and UnitPVPName then
-        local pvpName = SafeString(UnitPVPName(unit))
-        if pvpName and #pvpName > #name then
-            -- WoW: Forever First + Last name (e.g. "Kimej La" when UnitName is "Kimej")
-            if string.sub(pvpName, 1, #name + 1) == (name .. " ") then
+    if SafeBool(UnitIsPlayer(unit), false) then
+        -- WoW: Forever returns First Name, Surname as the two return values of UnitName(unit).
+        local surname = SafeString(rawSecond)
+        if surname and surname ~= "" then
+            return name .. " " .. surname
+        end
+        if GetUnitName then
+            local full = SafeString(GetUnitName(unit, true))
+            if full and #full > #name and string.sub(full, 1, #name + 1) == (name .. " ") then
+                return full
+            end
+        end
+        if UnitPVPName then
+            local pvpName = SafeString(UnitPVPName(unit))
+            if pvpName and #pvpName > #name and string.sub(pvpName, 1, #name + 1) == (name .. " ") then
                 return pvpName
             end
         end
@@ -808,29 +959,98 @@ local function GetBestUnitName(unit)
 end
 NS.GetBestUnitName = GetBestUnitName
 
+local LIVE_UNIT_TOKENS = { "target", "mouseover", "focus", "targettarget", "player", "pet" }
+for i = 1, 4 do LIVE_UNIT_TOKENS[#LIVE_UNIT_TOKENS + 1] = "party" .. i end
+for i = 1, 40 do LIVE_UNIT_TOKENS[#LIVE_UNIT_TOKENS + 1] = "nameplate" .. i end
+for i = 1, 40 do LIVE_UNIT_TOKENS[#LIVE_UNIT_TOKENS + 1] = "raid" .. i end
+
+function NS.FindLiveUnitForName(targetName)
+    targetName = SafeString(targetName)
+    if not targetName or targetName == "" then return nil end
+    local want = string.lower(targetName)
+    for _, u in ipairs(LIVE_UNIT_TOKENS) do
+        if SafeUnitExists(u) then
+            local full = GetBestUnitName(u)
+            if full and string.lower(full) == want then
+                return u
+            end
+            local short = SafeString(UnitName(u))
+            if short and string.lower(short) == want then
+                return u
+            end
+        end
+    end
+    return nil
+end
+
+local function MatchesSingleRule(unit, rule, classFile, lvl)
+    if not rule or type(rule.classes) ~= "table" or not rule.classes[classFile] then return false end
+    if rule.faction == "FRIENDLY" and UnitIsFriend then
+        if not SafeBool(UnitIsFriend("player", unit), false) then return false end
+    elseif rule.faction == "ENEMY" and UnitIsEnemy then
+        if not SafeBool(UnitIsEnemy("player", unit), false) then return false end
+    end
+    local minL = tonumber(rule.minLevel) or 1
+    local maxL = tonumber(rule.maxLevel) or 60
+    if lvl == -1 then
+        if maxL < 60 then return false end
+    else
+        if lvl < minL or lvl > maxL then return false end
+    end
+    return true
+end
+
+local function MatchesPlayerFilter(unit)
+    if not NS.IsPlayerFilterActive() then return false end
+    if not SafeBool(UnitIsPlayer(unit), false) then return false end
+    local classDisplay, classFile = UnitClass(unit)
+    classFile = SafeString(classFile)
+    if not classFile then return false end
+    local lvl = UnitLevel and UnitLevel(unit)
+    if IsSecret(lvl) or type(lvl) ~= "number" then return false end
+
+    for _, entry in ipairs(NS.GetActivePlayerRules()) do
+        if MatchesSingleRule(unit, entry.rule, classFile, lvl) then
+            return true, SafeString(classDisplay) or CLASS_DISPLAY[classFile] or classFile, classFile, lvl
+        end
+    end
+    return false
+end
+
 local function CheckUnit(unit)
-    if not MobSniperDB or #MobSniperDB.watchList == 0 then return nil end
+    if not MobSniperDB then return nil end
+    local hasWatch = #MobSniperDB.watchList > 0
+    local hasPlayerFilter = NS.IsPlayerFilterActive()
+    if not hasWatch and not hasPlayerFilter then return nil end
     if not SafeUnitExists(unit) then return nil end
     if SafeBool(UnitIsDead(unit), true) or SafeBool(UnitIsUnit(unit, "player"), true) then return nil end
 
     local fullName = GetBestUnitName(unit)
     local shortName = SafeString(UnitName(unit))
-    local matchedName
-    if fullName and NS.IsWatchedMob(fullName) then
+    local matchedName, isPlayerMatch, pClassDisplay, pClassFile, pLevel
+    if hasWatch and fullName and NS.IsWatchedMob(fullName) then
         matchedName = fullName
-    elseif shortName and NS.IsWatchedMob(shortName) then
+    elseif hasWatch and shortName and NS.IsWatchedMob(shortName) then
         matchedName = fullName or shortName
-    else
-        return nil
+    elseif hasPlayerFilter then
+        local okP, cDisp, cFile, lvl = MatchesPlayerFilter(unit)
+        if okP and (fullName or shortName) then
+            matchedName = fullName or shortName
+            isPlayerMatch, pClassDisplay, pClassFile, pLevel = true, cDisp, cFile, lvl
+        end
     end
+    if not matchedName then return nil end
     local name = matchedName
 
     local guid = SafeString(UnitGUID(unit)) or name
-    local npcID = ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(name))
+    local npcID = (not isPlayerMatch) and (ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(name))) or nil
     local now = GetTime()
 
     local prevSpotted = NS.lastSpottedMob and NS.lastSpottedMob.name
-    NS.lastSpottedMob = { name = name, time = now, npcID = npcID, unit = unit }
+    NS.lastSpottedMob = {
+        name = name, time = now, npcID = npcID, unit = unit,
+        isPlayer = isPlayerMatch, classFile = pClassFile, className = pClassDisplay, level = pLevel,
+    }
     if prevSpotted ~= name then
         NS.UpdateSecureButton()
     end
@@ -854,11 +1074,20 @@ local function CheckUnit(unit)
         if MobSniperDB.soundAlert then
             PlayBell()
         end
+        local playerSubHint = nil
+        if isPlayerMatch then
+            local lvlTxt = (pLevel == -1) and "??" or tostring(pLevel or "?")
+            local cHex = CLASS_HEX[pClassFile] or "|cffffffff"
+            local detailStr = string.format("Lv %s %s", lvlTxt, pClassDisplay or "Player")
+            local coordStr = (px and py) and string.format(" (%.1f, %.1f)", px, py) or ""
+            Print(string.format("Found %s%s|r — %s%s|r%s", cHex, name, cHex, detailStr, coordStr))
+            playerSubHint = string.format("%s%s|r |cffbbbbbb• Click SNIPE or press keybind|r", cHex, detailStr)
+        end
         if NS.FlashTargetButton then
             NS.FlashTargetButton(name, npcID, unit)
         end
         if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
-            NS.ShowAlertBanner(name, npcID, unit)
+            NS.ShowAlertBanner(name, npcID, unit, false, playerSubHint, pClassFile)
         end
     end
 
@@ -873,6 +1102,11 @@ local function GetWatchedTargetName()
         return fullName
     elseif shortName and NS.IsWatchedMob(shortName) then
         return fullName or shortName
+    end
+    local okP, cDisp, _, lvl = MatchesPlayerFilter("target")
+    if okP and (fullName or shortName) then
+        local lvlTxt = (lvl == -1) and "??" or tostring(lvl or "?")
+        return string.format("%s (Lv %s %s)", fullName or shortName, lvlTxt, cDisp or "Player")
     end
     return nil, IsSecret(rawName)
 end
@@ -1080,7 +1314,7 @@ end
 -- Periodically scans all visible nameplates, mouseover, target, focus, group targets, and world tooltip objects
 function NS.ScanNearbyUnits()
     if not MobSniperDB or not MobSniperDB.autoScan then return end
-    if #MobSniperDB.watchList == 0 then
+    if #MobSniperDB.watchList == 0 and not NS.IsPlayerFilterActive() then
         if NS.currentNearbyMob ~= nil then
             NS.currentNearbyMob = nil
             if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
