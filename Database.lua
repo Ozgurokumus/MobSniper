@@ -1789,6 +1789,576 @@ function DB.GetActiveQuests(filterLower)
     return results
 end
 
+-- Fast cached lookup: active quests & live objective progress (yours + teammates via QuestieComms & MobSniper sync)
+local questTargetsMetaCache = {} -- [questID] = { allTargets = { [lower]=true }, targetItems = { [lower]={ [itemLower]=true } }, targetCredits = { [lower]={ [txtLower]=true } } }
+local activeQuestLogCache = nil
+local activeQuestLogTime = 0
+local teammateQuestProgress = {} -- [shortName] = { [questID] = { [objIdx] = { fulfilled = n, required = n } } }
+
+local cachedQuestieComms = nil
+local cachedQuestiePlayer = nil
+
+local function GetQuestieComms()
+    if cachedQuestieComms then return cachedQuestieComms end
+    if QuestieLoader and QuestieLoader.ImportModule then
+        local ok, mod = pcall(QuestieLoader.ImportModule, QuestieLoader, "QuestieComms")
+        if ok and type(mod) == "table" then
+            cachedQuestieComms = mod
+            return mod
+        end
+    end
+    return nil
+end
+
+local function GetQuestiePlayer()
+    if cachedQuestiePlayer then return cachedQuestiePlayer end
+    if QuestieLoader and QuestieLoader.ImportModule then
+        local ok, mod = pcall(QuestieLoader.ImportModule, QuestieLoader, "QuestiePlayer")
+        if ok and type(mod) == "table" then
+            cachedQuestiePlayer = mod
+            return mod
+        end
+    end
+    return nil
+end
+
+function DB.InvalidateActiveQuestCache()
+    activeQuestLogCache = nil
+    activeQuestLogTime = 0
+end
+
+function DB.RecordTeammateQuestProgress(playerName, questID, objMap)
+    if type(playerName) ~= "string" or playerName == "" then return end
+    questID = tonumber(questID)
+    if not questID or questID <= 0 or type(objMap) ~= "table" then return end
+    local short = playerName:match("^([^%-]+)") or playerName
+    teammateQuestProgress[short] = teammateQuestProgress[short] or {}
+    teammateQuestProgress[short][questID] = objMap
+end
+
+function DB.ClearTeammateQuestProgress()
+    wipe(teammateQuestProgress)
+end
+
+function DB.GetLocalQuestProgressForSync()
+    local quests = IterateQuestLog()
+    local out = {}
+    for _, q in ipairs(quests) do
+        if q.questID and q.questID > 0 and q.objectives and #q.objectives > 0 then
+            local parts = {}
+            for idx, obj in ipairs(q.objectives) do
+                if obj.desc then
+                    local f, r = obj.desc:match("(%d+)%s*/%s*(%d+)")
+                    if f and r then
+                        parts[#parts + 1] = string.format("%d:%d/%d", idx, tonumber(f) or 0, tonumber(r) or 1)
+                    elseif obj.finished then
+                        parts[#parts + 1] = string.format("%d:1/1", idx)
+                    else
+                        parts[#parts + 1] = string.format("%d:0/1", idx)
+                    end
+                end
+            end
+            if #parts > 0 then
+                out[#out + 1] = { questID = q.questID, packed = table.concat(parts, ";") }
+            end
+        end
+    end
+    return out
+end
+
+local function GetClassColorHex(classToken)
+    if classToken and RAID_CLASS_COLORS and RAID_CLASS_COLORS[classToken] then
+        local c = RAID_CLASS_COLORS[classToken]
+        return string.format("|cff%02x%02x%02x", math.floor((c.r or 1) * 255 + 0.5), math.floor((c.g or 1) * 255 + 0.5), math.floor((c.b or 1) * 255 + 0.5))
+    end
+    return nil
+end
+
+local function GetCurrentGroupMembers()
+    local members = {} -- [shortName] = colorHex
+    if not (IsInGroup and IsInGroup()) then return members end
+
+    local myName = UnitName and UnitName("player")
+    if type(myName) == "string" then
+        myName = myName:match("^([^%-]+)") or myName
+    else
+        myName = nil
+    end
+
+    local function addUnit(u)
+        if UnitExists and UnitExists(u) then
+            local okN, n = pcall(UnitName, u)
+            if okN and type(n) == "string" and n ~= "" then
+                local short = n:match("^([^%-]+)") or n
+                if short ~= myName then
+                    local color = "|cffaaccee"
+                    if UnitClass then
+                        local okC, _, token = pcall(UnitClass, u)
+                        if okC and token then
+                            color = GetClassColorHex(token) or color
+                        end
+                    end
+                    members[short] = color
+                end
+            end
+        end
+    end
+
+    if IsInRaid and IsInRaid() then
+        for i = 1, 40 do addUnit("raid" .. i) end
+    else
+        for i = 1, 4 do addUnit("party" .. i) end
+    end
+    return members
+end
+
+local function ResolveTeammateColor(shortName, groupMembers)
+    if groupMembers and groupMembers[shortName] then
+        return groupMembers[shortName]
+    end
+    local qp = GetQuestiePlayer()
+    if qp and qp.GetPartyMemberByName then
+        local ok, info = pcall(qp.GetPartyMemberByName, qp, shortName)
+        if ok and info and info.colorHex then
+            return "|c" .. info.colorHex
+        end
+    end
+    local qc = GetQuestieComms()
+    if qc and type(qc.remotePlayerClasses) == "table" and qc.remotePlayerClasses[shortName] then
+        return GetClassColorHex(qc.remotePlayerClasses[shortName]) or "|cffaaccee"
+    end
+    return "|cffaaccee"
+end
+
+local function FormatRemoteObjectiveText(templateText, fulfilled, required, fallbackLabel)
+    local hasNums = (type(fulfilled) == "number" and type(required) == "number" and required > 0)
+    if type(templateText) == "string" and templateText ~= "" then
+        if hasNums and templateText:find("%d+%s*/%s*%d+") then
+            return (templateText:gsub("(%d+)%s*/%s*(%d+)", tostring(fulfilled) .. "/" .. tostring(required), 1))
+        elseif hasNums then
+            return string.format("%d/%d %s", fulfilled, required, templateText)
+        end
+        return templateText
+    end
+    if hasNums then
+        if type(fallbackLabel) == "string" and fallbackLabel ~= "" then
+            return string.format("%d/%d %s", fulfilled, required, fallbackLabel)
+        end
+        return string.format("%d/%d", fulfilled, required)
+    end
+    return fallbackLabel or ""
+end
+
+local function GetQuestTargetsMeta(questID)
+    if not questID or questID <= 0 or not DB.HasQuestie() then return nil end
+    local cached = questTargetsMetaCache[questID]
+    if cached then return cached end
+
+    local qdb = GetQuestieDB()
+    if not qdb then return nil end
+
+    local meta = {
+        allTargets = {},
+        targetItems = {},
+        targetCredits = {},
+    }
+
+    local function linkTargetItem(tName, itemName)
+        if type(tName) ~= "string" or tName == "" then return end
+        local tl = string.lower(tName)
+        meta.allTargets[tl] = true
+        if type(itemName) == "string" and itemName ~= "" then
+            local il = string.lower(itemName)
+            meta.targetItems[tl] = meta.targetItems[tl] or {}
+            meta.targetItems[tl][il] = true
+        end
+    end
+
+    local function linkTargetCredit(tName, creditText)
+        if type(tName) ~= "string" or tName == "" then return end
+        local tl = string.lower(tName)
+        meta.allTargets[tl] = true
+        if type(creditText) == "string" and creditText ~= "" then
+            local cl = string.lower(creditText)
+            meta.targetCredits[tl] = meta.targetCredits[tl] or {}
+            meta.targetCredits[tl][cl] = true
+        end
+    end
+
+    -- Collect all resolved mobs/objects from full QuestieDB quest resolver (including object-drop bosses)
+    local allMobs = DB.GetMobsForQuestID(questID, false)
+    for _, m in ipairs(allMobs) do
+        if type(m) == "string" and m ~= "" then
+            meta.allTargets[string.lower(m)] = true
+        end
+    end
+
+    local questZoneID = SafeQuery(qdb.QueryQuestSingle, questID, "zoneOrSort")
+    if type(questZoneID) ~= "number" or questZoneID <= 0 then questZoneID = nil end
+    local objectives = SafeQuery(qdb.QueryQuestSingle, questID, "objectives")
+    if type(objectives) == "table" then
+        -- [2] Object objectives
+        if type(objectives[2]) == "table" and qdb.QueryObjectSingle then
+            for _, obj in ipairs(objectives[2]) do
+                if type(obj) == "table" and obj[1] then
+                    local oName = SafeQuery(qdb.QueryObjectSingle, obj[1], "name")
+                    if type(oName) == "string" and oName ~= "" then
+                        meta.allTargets[string.lower(oName)] = true
+                    end
+                end
+            end
+        end
+        -- [3] Item drop objectives -> map each dropping mob/object to the specific item name
+        if type(objectives[3]) == "table" then
+            for _, obj in ipairs(objectives[3]) do
+                if type(obj) == "table" and obj[1] then
+                    local itemID = obj[1]
+                    local itemName = itemNameCache[itemID]
+                    if itemName == nil then
+                        itemName = SafeQuery(qdb.QueryItemSingle, itemID, "name")
+                    end
+                    local itemMobs = DB.GetMobsForItemID(itemID, questZoneID)
+                    for _, m in ipairs(itemMobs) do
+                        linkTargetItem(m, itemName)
+                    end
+                    local objDrops = SafeQuery(qdb.QueryItemSingle, itemID, "objectDrops")
+                    if type(objDrops) == "table" and qdb.QueryObjectSingle then
+                        for _, oid in ipairs(objDrops) do
+                            local oName = SafeQuery(qdb.QueryObjectSingle, oid, "name")
+                            if type(oName) == "string" and oName ~= "" then
+                                linkTargetItem(oName, itemName)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        -- [5] Kill credit objectives -> map each credit NPC to the objective text / root name
+        if type(objectives[5]) == "table" then
+            for _, obj in ipairs(objectives[5]) do
+                if type(obj) == "table" then
+                    local rootName = type(obj[2]) == "number" and SafeQuery(qdb.QueryNPCSingle, obj[2], "name") or nil
+                    if type(obj[1]) == "table" then
+                        for _, npcID in ipairs(obj[1]) do
+                            local nName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
+                            if type(nName) == "string" and nName ~= "" then
+                                linkTargetCredit(nName, obj[3] or rootName)
+                                if rootName then linkTargetCredit(nName, rootName) end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    questTargetsMetaCache[questID] = meta
+    return meta
+end
+
+function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
+    if type(targetName) ~= "string" or targetName == "" then return {} end
+    local lower = string.lower(targetName)
+
+    local now = GetTime and GetTime() or 0
+    if not activeQuestLogCache or (now - activeQuestLogTime) > 0.6 then
+        activeQuestLogCache = IterateQuestLog()
+        activeQuestLogTime = now
+    end
+
+    local inGroup = (IsInGroup and IsInGroup()) or false
+    local groupMembers = inGroup and GetCurrentGroupMembers() or {}
+    local myName = UnitName and UnitName("player")
+    if type(myName) == "string" then myName = myName:match("^([^%-]+)") or myName else myName = nil end
+    local qc = inGroup and GetQuestieComms() or nil
+    local qp = inGroup and GetQuestiePlayer() or nil
+
+    local function isTeammate(playerName)
+        if type(playerName) ~= "string" or playerName == "" then return false, nil end
+        local short = playerName:match("^([^%-]+)") or playerName
+        if myName and short == myName then return false, nil end
+        if groupMembers[short] then return true, short end
+        if qp and qp.GetPartyMemberByName then
+            local ok, info = pcall(qp.GetPartyMemberByName, qp, short)
+            if ok and info then return true, short end
+        end
+        return false, nil
+    end
+
+    local matches = {}
+    local matchedQuestIDs = {}
+
+    for _, q in ipairs(activeQuestLogCache) do
+        local matched = false
+        local meta = (q.questID and q.questID > 0) and GetQuestTargetsMeta(q.questID) or nil
+        if meta and meta.allTargets[lower] then
+            matched = true
+        end
+
+        -- Also check live objective text directly (works even without QuestieDB)
+        local directObjs = {}
+        local itemObjs = {}
+        local creditObjs = {}
+        local allObjs = {}
+        local allDone = (#q.objectives > 0)
+
+        local linkedItems = meta and meta.targetItems[lower] or nil
+        local linkedCredits = meta and meta.targetCredits[lower] or nil
+
+        for objIdx, obj in ipairs(q.objectives) do
+            if obj.desc and obj.desc ~= "" then
+                if not obj.finished then allDone = false end
+                local dLower = string.lower(obj.desc)
+                local entry = { idx = objIdx, text = obj.desc, finished = obj.finished and true or false }
+                allObjs[#allObjs + 1] = entry
+
+                local mFromObj = ExtractMonsterNameFromObjective(obj.desc)
+                if (mFromObj and string.lower(mFromObj) == lower) or string.find(dLower, lower, 1, true) then
+                    matched = true
+                    directObjs[#directObjs + 1] = entry
+                else
+                    if linkedItems then
+                        for itemLower in pairs(linkedItems) do
+                            if string.find(dLower, itemLower, 1, true) then
+                                itemObjs[#itemObjs + 1] = entry
+                                break
+                            end
+                        end
+                    end
+                    if linkedCredits then
+                        for credLower in pairs(linkedCredits) do
+                            if string.find(dLower, credLower, 1, true) then
+                                creditObjs[#creditObjs + 1] = entry
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if matched then
+            -- Prefer objectives specifically tied to this mob/item; fall back to all quest objectives (capped at 4)
+            local chosen = {}
+            local seenText = {}
+            local function addList(src)
+                for _, e in ipairs(src) do
+                    if not seenText[e.text] then
+                        seenText[e.text] = true
+                        chosen[#chosen + 1] = e
+                    end
+                end
+            end
+            addList(directObjs)
+            addList(itemObjs)
+            addList(creditObjs)
+            if #chosen == 0 then
+                for i = 1, math.min(#allObjs, 4) do
+                    chosen[#chosen + 1] = allObjs[i]
+                end
+            end
+
+            -- Collect teammate progress for this quest (QuestieComms + MobSniper addon sync)
+            local teammates = {}
+            if inGroup and q.questID and q.questID > 0 then
+                local mergedByPlayer = {} -- [shortName] = { [objIdx] = { fulfilled, required } }
+                if qc and qc.GetQuest then
+                    local okQ, remotePlayers = pcall(qc.GetQuest, qc, q.questID)
+                    if okQ and type(remotePlayers) == "table" then
+                        for pName, objData in pairs(remotePlayers) do
+                            local okMember, short = isTeammate(pName)
+                            if okMember and type(objData) == "table" then
+                                mergedByPlayer[short] = mergedByPlayer[short] or {}
+                                for oIdx, oVal in pairs(objData) do
+                                    if type(oVal) == "table" then
+                                        mergedByPlayer[short][oIdx] = {
+                                            fulfilled = tonumber(oVal.fulfilled),
+                                            required = tonumber(oVal.required),
+                                        }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                for pName, qMap in pairs(teammateQuestProgress) do
+                    local okMember, short = isTeammate(pName)
+                    if okMember and type(qMap) == "table" and type(qMap[q.questID]) == "table" then
+                        mergedByPlayer[short] = mergedByPlayer[short] or {}
+                        for oIdx, oVal in pairs(qMap[q.questID]) do
+                            if not mergedByPlayer[short][oIdx] and type(oVal) == "table" then
+                                mergedByPlayer[short][oIdx] = oVal
+                            end
+                        end
+                    end
+                end
+
+                local sortedPlayers = {}
+                for short in pairs(mergedByPlayer) do sortedPlayers[#sortedPlayers + 1] = short end
+                table.sort(sortedPlayers)
+
+                for _, short in ipairs(sortedPlayers) do
+                    local color = ResolveTeammateColor(short, groupMembers)
+                    local objData = mergedByPlayer[short]
+                    local addedForPlayer = false
+                    for _, ch in ipairs(chosen) do
+                        local ro = ch.idx and objData[ch.idx]
+                        if ro then
+                            local f, r = ro.fulfilled, ro.required
+                            local fin = (type(f) == "number" and type(r) == "number" and r > 0 and f >= r)
+                            teammates[#teammates + 1] = {
+                                player = short,
+                                color = color,
+                                text = FormatRemoteObjectiveText(ch.text, f, r, targetName),
+                                finished = fin,
+                            }
+                            addedForPlayer = true
+                        end
+                    end
+                    if not addedForPlayer then
+                        for oIdx, ro in pairs(objData) do
+                            local baseDesc = q.objectives[oIdx] and q.objectives[oIdx].desc
+                            local f, r = ro.fulfilled, ro.required
+                            local fin = (type(f) == "number" and type(r) == "number" and r > 0 and f >= r)
+                            teammates[#teammates + 1] = {
+                                player = short,
+                                color = color,
+                                text = FormatRemoteObjectiveText(baseDesc, f, r, targetName),
+                                finished = fin,
+                            }
+                            break
+                        end
+                    end
+                end
+            end
+
+            if q.questID and q.questID > 0 then
+                matchedQuestIDs[q.questID] = true
+            end
+            matches[#matches + 1] = {
+                questID = q.questID,
+                title = q.title,
+                level = q.level or 0,
+                allFinished = allDone,
+                objectives = chosen,
+                teammates = teammates,
+            }
+        end
+    end
+
+    -- Also detect quests ONLY teammates are on (e.g. you already turned it in and are helping a party member!)
+    if inGroup then
+        local partyOnly = {} -- [questID] = { title, level, teammates = {...}, seen = {} }
+        local qdb = GetQuestieDB()
+
+        local function ensurePartyQuest(qid)
+            if not qid or qid <= 0 or matchedQuestIDs[qid] then return nil end
+            if not partyOnly[qid] then
+                local qName = qdb and SafeQuery(qdb.QueryQuestSingle, qid, "name") or ("Quest #" .. tostring(qid))
+                local qLvl = qdb and SafeQuery(qdb.QueryQuestSingle, qid, "questLevel") or 0
+                partyOnly[qid] = {
+                    questID = qid,
+                    title = qName,
+                    level = type(qLvl) == "number" and qLvl or 0,
+                    isPartyOnly = true,
+                    allFinished = false,
+                    objectives = {},
+                    teammates = {},
+                    seen = {},
+                }
+            end
+            return partyOnly[qid]
+        end
+
+        -- Source A: QuestieComms entity tooltip keys ("m_<npcID>" / "o_<objectID>")
+        if qc and qc.data and qc.data.KeyExists and qc.data.GetTooltip then
+            local keys = {}
+            local rNpc = npcID or DB.GetMobNPCID(targetName)
+            if type(rNpc) == "number" and rNpc > 0 then keys[#keys + 1] = "m_" .. tostring(rNpc) end
+            local rObj = objectID or (DB.IsKnownObjectName(targetName) and DB.GetObjectIDByName(targetName))
+            if type(rObj) == "number" and rObj > 0 then keys[#keys + 1] = "o_" .. tostring(rObj) end
+
+            for _, key in ipairs(keys) do
+                local okEx, exists = pcall(qc.data.KeyExists, qc.data, key)
+                if okEx and exists then
+                    local okT, tipData = pcall(qc.data.GetTooltip, qc.data, key)
+                    if okT and type(tipData) == "table" then
+                        for qid, players in pairs(tipData) do
+                            local pq = ensurePartyQuest(qid)
+                            if pq and type(players) == "table" then
+                                for pName, objs in pairs(players) do
+                                    local okMember, short = isTeammate(pName)
+                                    if okMember and type(objs) == "table" then
+                                        local color = ResolveTeammateColor(short, groupMembers)
+                                        for oIdx, row in pairs(objs) do
+                                            if type(row) == "table" then
+                                                local dedupKey = short .. ":" .. tostring(oIdx)
+                                                if not pq.seen[dedupKey] then
+                                                    pq.seen[dedupKey] = true
+                                                    local f, r = tonumber(row.fulfilled), tonumber(row.required)
+                                                    local fin = (f and r and r > 0 and f >= r) and true or false
+                                                    local txt = FormatRemoteObjectiveText(row.nativeText, f, r, row.text or targetName)
+                                                    pq.teammates[#pq.teammates + 1] = {
+                                                        player = short,
+                                                        color = color,
+                                                        text = txt,
+                                                        finished = fin,
+                                                    }
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Source B: MobSniper's own teammateQuestProgress sync for quests you don't have
+        for pName, qMap in pairs(teammateQuestProgress) do
+            local okMember, short = isTeammate(pName)
+            if okMember and type(qMap) == "table" then
+                local color = ResolveTeammateColor(short, groupMembers)
+                for qid, objs in pairs(qMap) do
+                    if not matchedQuestIDs[qid] then
+                        local meta = GetQuestTargetsMeta(qid)
+                        if meta and meta.allTargets[lower] then
+                            local pq = ensurePartyQuest(qid)
+                            if pq and type(objs) == "table" then
+                                for oIdx, row in pairs(objs) do
+                                    local dedupKey = short .. ":" .. tostring(oIdx)
+                                    if not pq.seen[dedupKey] and type(row) == "table" then
+                                        pq.seen[dedupKey] = true
+                                        local f, r = tonumber(row.fulfilled), tonumber(row.required)
+                                        local fin = (f and r and r > 0 and f >= r) and true or false
+                                        pq.teammates[#pq.teammates + 1] = {
+                                            player = short,
+                                            color = color,
+                                            text = FormatRemoteObjectiveText(nil, f, r, targetName),
+                                            finished = fin,
+                                        }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for _, pq in pairs(partyOnly) do
+            if #pq.teammates > 0 then
+                pq.seen = nil
+                matches[#matches + 1] = pq
+            end
+        end
+    end
+
+    return matches
+end
+
 local function GetMatchTier(lowerName, queryLower)
     if lowerName == queryLower then
         return 1

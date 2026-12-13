@@ -5,6 +5,7 @@ NS.Map = Map
 local WHITE8X8 = "Interface\\Buttons\\WHITE8x8"
 local CIRCLE_TEX = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
 local RING_TEX = "Interface\\Minimap\\Ping\\ping2"
+local STAR_GLOW_TEX = "Interface\\Cooldown\\star4"
 
 local FLAT_BACKDROP = {
     bgFile = WHITE8X8,
@@ -431,49 +432,176 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
 end
 
 --------------------------------------------------------------------------------
--- Crisp Sniper Pin Texture Helper
+-- Soft, Distinct Sniper Target Reticle Helper (Crosshair + Soft Aura for Mobs,
+-- Glowing Square for Objects — unmistakably distinct from round player markers)
 --------------------------------------------------------------------------------
-local function CreateSniperDotPin(parent, size)
-    local btn = CreateFrame("Button", nil, parent)
-    btn:SetSize(size, size)
-
-    local shadow = btn:CreateTexture(nil, "BACKGROUND")
-    shadow:SetAllPoints()
-    shadow:SetTexture(CIRCLE_TEX)
-    shadow:SetVertexColor(0, 0, 0, 0.92)
-    btn.shadow = shadow
-
-    local fill = btn:CreateTexture(nil, "ARTWORK")
-    fill:SetPoint("TOPLEFT", btn, "TOPLEFT", 1.5, -1.5)
-    fill:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -1.5, 1.5)
-    fill:SetTexture(CIRCLE_TEX)
-    btn.fill = fill
-
-    local core = btn:CreateTexture(nil, "OVERLAY")
-    core:SetPoint("CENTER", btn, "CENTER", 0, 0)
-    core:SetSize(math.max(3, size * 0.34), math.max(3, size * 0.34))
-    core:SetTexture(CIRCLE_TEX)
-    core:SetVertexColor(1, 1, 1, 0.92)
-    btn.core = core
-
-    return btn
-end
-
 local function SetPinDisplaySize(pin, sz)
+    if not pin or not sz then return end
+    sz = math.max(0.15, sz)
     pin:SetSize(sz, sz)
+    if pin.halo then
+        pin.halo:SetSize(sz * 1.55, sz * 1.55)
+    end
+    if pin.tickHShadow then
+        pin.tickHShadow:SetSize(sz * 1.20, sz * 0.22)
+        pin.tickVShadow:SetSize(sz * 0.22, sz * 1.20)
+    end
+    if pin.tickH then
+        pin.tickH:SetSize(sz * 1.10, sz * 0.13)
+        pin.tickV:SetSize(sz * 0.13, sz * 1.10)
+    end
+    local isObj = pin._isObject
+    if pin.shadow then
+        local sh = isObj and (sz * 0.76) or (sz * 0.60)
+        pin.shadow:SetSize(sh, sh)
+    end
+    if pin.fill then
+        local fl = isObj and (sz * 0.56) or (sz * 0.44)
+        pin.fill:SetSize(fl, fl)
+    end
     if pin.core then
-        pin.core:SetSize(math.max(2.5, sz * 0.34), math.max(2.5, sz * 0.34))
+        local cr = isObj and (sz * 0.18) or (sz * 0.16)
+        pin.core:SetSize(cr, cr)
     end
 end
 
+local function CreateSniperDotPin(parent, size)
+    local btn = CreateFrame("Button", nil, parent)
+
+    -- Soft feathered 4-point outer aura (additive glow, zero harsh black ring)
+    local halo = btn:CreateTexture(nil, "BACKGROUND")
+    halo:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    halo:SetTexture(STAR_GLOW_TEX)
+    if halo.SetBlendMode then halo:SetBlendMode("ADD") end
+    btn.halo = halo
+
+    -- Subtle dark backing behind crosshair ticks for contrast over bright terrain
+    local tickHShadow = btn:CreateTexture(nil, "BORDER")
+    tickHShadow:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    tickHShadow:SetTexture(WHITE8X8)
+    tickHShadow:SetVertexColor(0.04, 0.05, 0.08, 0.42)
+    btn.tickHShadow = tickHShadow
+
+    local tickVShadow = btn:CreateTexture(nil, "BORDER")
+    tickVShadow:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    tickVShadow:SetTexture(WHITE8X8)
+    tickVShadow:SetVertexColor(0.04, 0.05, 0.08, 0.42)
+    btn.tickVShadow = tickVShadow
+
+    -- Subtle soft rim around the center jewel
+    local shadow = btn:CreateTexture(nil, "BORDER")
+    shadow:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    shadow:SetTexture(CIRCLE_TEX)
+    shadow:SetVertexColor(0.05, 0.06, 0.09, 0.58)
+    btn.shadow = shadow
+
+    -- Crisp hairline sniper crosshair ticks (+) — makes targets instantly distinct from round player dots
+    local tickH = btn:CreateTexture(nil, "ARTWORK")
+    tickH:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    tickH:SetTexture(WHITE8X8)
+    btn.tickH = tickH
+
+    local tickV = btn:CreateTexture(nil, "ARTWORK")
+    tickV:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    tickV:SetTexture(WHITE8X8)
+    btn.tickV = tickV
+
+    -- Soft luminous center jewel
+    local fill = btn:CreateTexture(nil, "ARTWORK", nil, 2)
+    fill:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    fill:SetTexture(CIRCLE_TEX)
+    btn.fill = fill
+
+    -- Tiny pinpoint glint
+    local core = btn:CreateTexture(nil, "OVERLAY")
+    core:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    core:SetTexture(CIRCLE_TEX)
+    core:SetVertexColor(1, 1, 1, 0.88)
+    btn.core = core
+
+    SetPinDisplaySize(btn, size or 11)
+    return btn
+end
+
 local function SetPinStyle(pin, r, g, b, alpha, isObject)
+    local a = alpha or 0.90
+    pin._isObject = isObject and true or false
+    pin._rgb = { r, g, b }
+    pin._alpha = a
     local tex = isObject and WHITE8X8 or CIRCLE_TEX
     pin.shadow:SetTexture(tex)
     pin.fill:SetTexture(tex)
     pin.core:SetTexture(tex)
-    pin.fill:SetVertexColor(r, g, b, alpha or 1)
-    pin.shadow:SetVertexColor(0, 0, 0, (alpha or 1) * 0.92)
-    pin.core:SetVertexColor(1, 1, 1, (alpha or 1) * 0.92)
+    if pin.halo then
+        pin.halo:SetVertexColor(r, g, b, a * 0.18)
+    end
+    pin.fill:SetVertexColor(r, g, b, a * 0.85)
+    pin.shadow:SetVertexColor(0.05, 0.06, 0.09, a * 0.52)
+    pin.core:SetVertexColor(0.95, 0.96, 0.98, a * 0.42)
+    if pin.tickH then
+        if isObject then
+            pin.tickH:Hide()
+            pin.tickV:Hide()
+            pin.tickHShadow:Hide()
+            pin.tickVShadow:Hide()
+        else
+            pin.tickH:SetVertexColor(r, g, b, a * 0.72)
+            pin.tickV:SetVertexColor(r, g, b, a * 0.72)
+            pin.tickHShadow:SetVertexColor(0.04, 0.05, 0.08, a * 0.38)
+            pin.tickVShadow:SetVertexColor(0.04, 0.05, 0.08, a * 0.38)
+            pin.tickH:Show()
+            pin.tickV:Show()
+            pin.tickHShadow:Show()
+            pin.tickVShadow:Show()
+        end
+    end
+    if pin._baseSize then
+        SetPinDisplaySize(pin, pin._baseSize)
+    end
+end
+
+local function SetPinHovered(pin, hovered)
+    if not pin then return end
+    local base = pin._baseSize or 11
+    SetPinDisplaySize(pin, hovered and (base * 1.30) or base)
+    if pin.halo and pin._rgb then
+        local c = pin._rgb
+        local a = pin._alpha or 0.90
+        pin.halo:SetVertexColor(c[1], c[2], c[3], hovered and (a * 0.42) or (a * 0.18))
+    end
+end
+
+local function AppendQuestProgressToTooltip(tooltip, targetName, npcID, objectID)
+    if not tooltip or not targetName or not NS.DB or not NS.DB.GetActiveQuestProgressForTarget then return end
+    local quests = NS.DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID)
+    if not quests or #quests == 0 then return end
+    for i = 1, math.min(#quests, 3) do
+        local q = quests[i]
+        local lvlPrefix = (q.level and q.level > 0) and string.format("[%d] ", q.level) or ""
+        local tag = ""
+        if q.isPartyOnly then
+            tag = " |cff66ccff(Party)|r"
+        elseif q.allFinished then
+            tag = " |cff33ee66(Complete)|r"
+        end
+        tooltip:AddLine(lvlPrefix .. (q.title or "Quest") .. tag, 1, 0.82, 0)
+        for _, obj in ipairs(q.objectives or {}) do
+            if obj.finished then
+                tooltip:AddLine("  - " .. obj.text, 0.35, 0.92, 0.45)
+            else
+                tooltip:AddLine("  - " .. obj.text, 0.92, 0.94, 0.96)
+            end
+        end
+        if q.teammates and #q.teammates > 0 then
+            for j = 1, math.min(#q.teammates, 6) do
+                local tm = q.teammates[j]
+                local nameTag = (tm.color or "|cffaaccee") .. (tm.player or "Party") .. "|r"
+                local progCol = tm.finished and "|cff55dd66" or "|cffffd888"
+                local indent = q.isPartyOnly and "  - " or "    • "
+                tooltip:AddLine(string.format("%s%s: %s%s|r", indent, nameTag, progCol, tm.text or ""), 0.85, 0.85, 0.85)
+            end
+        end
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -488,7 +616,7 @@ local function AcquireWorldPin(idx)
     pin:SetScript("OnEnter", function(self)
         local d = self._data
         if not d then return end
-        SetPinDisplaySize(self, (self._baseSize or 12) * 1.35)
+        SetPinHovered(self, true)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         local r, g, b = d.r, d.g, d.b
         local tag = d.isObject and " |cff44ffcc[Object]|r" or (NS.DB and NS.DB.GetMobRankTag(d.mobName) or "")
@@ -509,6 +637,7 @@ local function AcquireWorldPin(idx)
         else
             GameTooltip:AddLine(string.format("%d spawn point(s) in zone", d.zoneTotal), 0.78, 0.85, 0.92)
         end
+        AppendQuestProgressToTooltip(GameTooltip, d.mobName, d.npcID, d.objectID)
         GameTooltip:AddLine("Left-Click: Set 3D Waypoint", 0.2, 1, 0.5)
         if isolatedMobLower == string.lower(d.mobName) then
             GameTooltip:AddLine("Right-Click: Show all watched mobs", 0.85, 0.85, 0.85)
@@ -518,7 +647,7 @@ local function AcquireWorldPin(idx)
         GameTooltip:Show()
     end)
     pin:SetScript("OnLeave", function(self)
-        SetPinDisplaySize(self, self._baseSize or 12)
+        SetPinHovered(self, false)
         GameTooltip:Hide()
     end)
     pin:SetScript("OnClick", function(self, button)
@@ -867,6 +996,7 @@ local function UpdateWorldLegend(entries, uiMapID)
             self.bg:SetColorTexture(info.r, info.g, info.b, 0.22)
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
             GameTooltip:AddLine(info.mobName, info.r, info.g, info.b)
+            AppendQuestProgressToTooltip(GameTooltip, info.mobName, info.npcID, info.objectID)
             GameTooltip:AddLine("Left-Click: Isolate / Show all on map", 1, 1, 1)
             GameTooltip:AddLine("Right-Click: Pin nearest 3D waypoint", 0.2, 1, 0.5)
             GameTooltip:Show()
@@ -887,6 +1017,20 @@ local function UpdateWorldLegend(entries, uiMapID)
     worldLegend:Show()
 end
 
+local function GetWorldCanvasScale()
+    local sc = WorldMapFrame and WorldMapFrame.ScrollContainer
+    local scale = (sc and sc.GetCanvasScale) and sc:GetCanvasScale() or 1
+    if worldOverlay and worldOverlay.GetEffectiveScale and sc and sc.GetEffectiveScale then
+        local oEff = worldOverlay:GetEffectiveScale()
+        local sEff = sc:GetEffectiveScale()
+        if oEff and sEff and sEff > 0 then
+            local ratio = oEff / sEff
+            if ratio > 0.05 then scale = ratio end
+        end
+    end
+    return (scale and scale > 0.05) and scale or 1
+end
+
 local function RedrawWorldMap()
     worldDirty = false
     HideAllWorldGraphics()
@@ -905,9 +1049,12 @@ local function RedrawWorldMap()
         return
     end
 
-    local mapID = worldShownMapId
-    local w, h = worldShownW, worldShownH
-    local scale = (worldShownScale and worldShownScale > 0) and worldShownScale or 1
+    local mapID = worldShownMapId or (WorldMapFrame.GetMapID and WorldMapFrame:GetMapID())
+    local canvas = WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas()
+    local w = (worldShownW and worldShownW > 0) and worldShownW or (canvas and canvas:GetWidth() or 0)
+    local h = (worldShownH and worldShownH > 0) and worldShownH or (canvas and canvas:GetHeight() or 0)
+    local scale = GetWorldCanvasScale()
+    worldShownScale = scale
     if not mapID or mapID <= 0 or w <= 0 or h <= 0 or watchCount == 0 then
         if worldLegend then worldLegend:Hide() end
         return
@@ -942,11 +1089,12 @@ local function RedrawWorldMap()
         return nil, nil, false
     end
 
-    local invScale = 1 / scale
-    local basePinSize = math.max(7, math.min(18, 12 * invScale))
-    local lineThickness = math.max(1.0, math.min(3.2, 2.0 * invScale))
-    local dashLen = math.max(4, 7 * invScale)
-    local gapLen = math.max(3, 5 * invScale)
+    local invScale = 1 / math.max(0.05, scale)
+    -- Keep exact screen-pixel sizing across every zoom level (including OpenMap 10x-48x street zoom)
+    local basePinSize = math.max(0.15, math.min(22, 11.5 * invScale))
+    local lineThickness = math.max(0.12, math.min(2.6, 1.35 * invScale))
+    local dashLen = math.max(0.4, 5.0 * invScale)
+    local gapLen = math.max(0.3, 4.0 * invScale)
     local legendEntries = {}
     local seenLegendMob = {}
 
@@ -1006,11 +1154,10 @@ local function RedrawWorldMap()
                                     worldActivePins = worldActivePins + 1
                                     local pin = AcquireWorldPin(worldActivePins)
                                     pin:SetFrameLevel(basePinLevel)
-                                    local pSize = (c.count > 1) and (basePinSize * 1.18) or basePinSize
+                                    local pSize = (c.count > 1) and (basePinSize * 1.14) or basePinSize
                                     if isObj then pSize = pSize * 0.92 end
                                     pin._baseSize = pSize
-                                    SetPinDisplaySize(pin, pSize)
-                                    SetPinStyle(pin, r, g, b, 0.96, isObj)
+                                    SetPinStyle(pin, r, g, b, 0.90, isObj)
                                     pin:ClearAllPoints()
                                     pin:SetPoint("CENTER", worldOverlay, "TOPLEFT", pxC, -pyC)
                                     pin._data = {
@@ -1045,12 +1192,13 @@ local function RedrawWorldMap()
                 local ring = sf:CreateTexture(nil, "OVERLAY")
                 ring:SetAllPoints()
                 ring:SetTexture(RING_TEX)
-                ring:SetVertexColor(0.15, 1.0, 0.45, 0.95)
+                if ring.SetBlendMode then ring:SetBlendMode("ADD") end
+                ring:SetVertexColor(0.20, 0.95, 0.52, 0.55)
                 sf.ring = ring
                 worldSpotFrame = sf
             end
             worldSpotFrame:SetFrameLevel(basePinLevel + 10)
-            local sSize = math.max(16, math.min(34, 24 * invScale))
+            local sSize = math.max(0.4, math.min(32, 22 * invScale))
             worldSpotFrame:SetSize(sSize, sSize)
             worldSpotFrame:ClearAllPoints()
             worldSpotFrame:SetPoint("CENTER", worldOverlay, "TOPLEFT", sx, -sy)
@@ -1068,7 +1216,8 @@ local function RedrawWorldMap()
                 local ring = fb:CreateTexture(nil, "OVERLAY")
                 ring:SetAllPoints()
                 ring:SetTexture(RING_TEX)
-                ring:SetVertexColor(0.20, 0.92, 1.00, 0.95)
+                if ring.SetBlendMode then ring:SetBlendMode("ADD") end
+                ring:SetVertexColor(0.20, 0.88, 0.98, 0.68)
                 fb.ring = ring
                 fb:SetScript("OnUpdate", function(self)
                     if not worldFocusTarget then
@@ -1083,14 +1232,14 @@ local function RedrawWorldMap()
                         return
                     end
                     local pulse = 0.85 + 0.30 * math.abs(math.sin(t * 5.0))
-                    local sz = (self._baseSize or 30) * pulse
+                    local sz = (self._baseSize or 26) * pulse
                     self:SetSize(sz, sz)
                     self:SetAlpha(math.min(1, rem))
                 end)
                 worldFocusBeacon = fb
             end
             worldFocusBeacon:SetFrameLevel(basePinLevel + 14)
-            local bSize = math.max(22, math.min(44, 30 * invScale))
+            local bSize = math.max(0.5, math.min(40, 26 * invScale))
             worldFocusBeacon._baseSize = bSize
             worldFocusBeacon:SetSize(bSize, bSize)
             worldFocusBeacon:SetAlpha(1)
@@ -1158,10 +1307,10 @@ local function InitWorldMapDriver()
         end
         local mapID = WorldMapFrame:GetMapID()
         local w, h = canvas:GetWidth(), canvas:GetHeight()
-        local scale = (WorldMapFrame.ScrollContainer and WorldMapFrame.ScrollContainer.GetCanvasScale)
-            and WorldMapFrame.ScrollContainer:GetCanvasScale() or 1
+        local scale = GetWorldCanvasScale()
         local isMax = WorldMapFrame.IsMaximized and WorldMapFrame:IsMaximized() or false
-        if worldDirty or isMax ~= worldShownMax or mapID ~= worldShownMapId or math.abs(w - worldShownW) > 0.5 or math.abs(h - worldShownH) > 0.5 or math.abs(scale - worldShownScale) > 0.08 then
+        local scaleChanged = math.abs(scale - worldShownScale) / math.max(0.05, worldShownScale) > 0.04
+        if worldDirty or isMax ~= worldShownMax or mapID ~= worldShownMapId or math.abs(w - worldShownW) > 0.5 or math.abs(h - worldShownH) > 0.5 or scaleChanged then
             worldShownMapId = mapID
             worldShownW = w
             worldShownH = h
@@ -1223,13 +1372,15 @@ end
 local function AcquireMinimapPin(idx)
     local pin = minimapPinPool[idx]
     if pin then return pin end
-    pin = CreateSniperDotPin(Minimap, 8)
+    pin = CreateSniperDotPin(Minimap, 9.5)
+    pin._baseSize = 9.5
     pin:SetScript("OnEnter", function(self)
         local d = self._data
         if not d then return end
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
         GameTooltip:AddLine(d.mobName, d.r, d.g, d.b)
         GameTooltip:AddLine(string.format("Spawn: %.1f, %.1f", d.x, d.y), 1, 1, 1)
+        AppendQuestProgressToTooltip(GameTooltip, d.mobName, d.npcID, d.objectID)
         GameTooltip:Show()
     end)
     pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1268,7 +1419,7 @@ RefreshMinimapPins = function()
                         minimapActivePins = minimapActivePins + 1
                         local pin = AcquireMinimapPin(minimapActivePins)
                         SetPinStyle(pin, r, g, b, 0.92, isObj)
-                        pin._data = { mobName = mobName, x = c.x, y = c.y, r = r, g = g, b = b, isObject = isObj }
+                        pin._data = { mobName = mobName, npcID = data.npcID, objectID = data.objectID, x = c.x, y = c.y, r = r, g = g, b = b, isObject = isObj }
                         pcall(hbd.AddMinimapIconMap, hbd, "MobSniper", pin, z.uiMapID, c.x / 100, c.y / 100, false, false)
                     end
                 end
@@ -1946,14 +2097,15 @@ function Map.CreateMiniMapWidget(parent, width, height)
                     pin:SetScript("OnEnter", function(selfPin)
                         local d = selfPin._data
                         if not d then return end
-                        SetPinDisplaySize(selfPin, (selfPin._baseSize or 8) * 1.38)
+                        SetPinHovered(selfPin, true)
                         GameTooltip:SetOwner(selfPin, "ANCHOR_RIGHT")
                         GameTooltip:AddLine(d.mobName, d.r, d.g, d.b)
                         GameTooltip:AddLine(string.format("%.1f, %.1f  (Click to pin 3D waypoint)", d.x, d.y), 1, 1, 1)
+                        AppendQuestProgressToTooltip(GameTooltip, d.mobName, d.npcID, d.objectID)
                         GameTooltip:Show()
                     end)
                     pin:SetScript("OnLeave", function(selfPin)
-                        SetPinDisplaySize(selfPin, selfPin._baseSize or 8)
+                        SetPinHovered(selfPin, false)
                         GameTooltip:Hide()
                     end)
                     pin:SetScript("OnClick", function(selfPin)
@@ -1964,10 +2116,9 @@ function Map.CreateMiniMapWidget(parent, width, height)
                     end)
                     self.pins[self.activePins] = pin
                 end
-                local pSize = (c.count > 1) and 9.5 or 7.5
+                local pSize = (c.count > 1) and 11 or 9.5
                 pin._baseSize = pSize
-                SetPinDisplaySize(pin, pSize)
-                SetPinStyle(pin, r, g, b, 0.98, entry.isObject)
+                SetPinStyle(pin, r, g, b, 0.90, entry.isObject)
                 pin._data = {
                     mobName = entry.mobName,
                     uiMapID = uiMapID,

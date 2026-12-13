@@ -87,12 +87,13 @@ end
 local ADDON_PREFIX = "MobSniper"
 local SOUND_BELL_ID = (SOUNDKIT and SOUNDKIT.TELL_MESSAGE) or 3081 -- Soft smooth whisper chime
 local ALERT_COOLDOWN = 45
-local ANNOUNCE_COOLDOWN = 120
+local ANNOUNCE_COOLDOWN = 30
 local MAX_MACRO_LEN = 255
 
 local watchLookup = {}
 local alertedGUIDs = {}
 local announcedGUIDs = {}
+local syncedGUIDs = {}
 local alertedObjectSpots = {}
 local pendingMacroUpdate = false
 local pendingClickRegUpdate = false
@@ -800,23 +801,58 @@ local function CheckUnit(unit)
         if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
             NS.ShowAlertBanner(name, npcID, unit)
         end
-        -- Ring a single bell for all party/raid members who also have MobSniper
-        if MobSniperDB.partyBell and IsInGroup() then
-            local channel = IsInRaid() and "RAID" or "PARTY"
+    end
+
+    return name
+end
+
+-- Fires ONLY when the player actively clicks the Snipe bar / presses their Snipe keybind to target & ping
+function NS.OnSnipePingClick()
+    if not MobSniperDB or not IsInGroup() then return end
+    if not MobSniperDB.partyBell and not MobSniperDB.partyAnnounce then return end
+    if not SafeUnitExists("target") then return end
+    if MobSniperDB.skipDead and SafeBool(UnitIsDead("target"), true) then return end
+
+    local fullName = GetBestUnitName("target")
+    local shortName = SafeString(UnitName("target"))
+    local name
+    if fullName and NS.IsWatchedMob(fullName) then
+        name = fullName
+    elseif shortName and NS.IsWatchedMob(shortName) then
+        name = fullName or shortName
+    else
+        return
+    end
+
+    local guid = SafeString(UnitGUID("target")) or name
+    local now = GetTime()
+    local channel = IsInRaid() and "RAID" or "PARTY"
+
+    -- Ring party/raid members who also have MobSniper (with per-mob cooldown so rapid key taps don't spam)
+    if MobSniperDB.partyBell then
+        if not syncedGUIDs[guid] or (now - syncedGUIDs[guid]) > ANNOUNCE_COOLDOWN then
+            syncedGUIDs[guid] = now
             SafeSendAddonMsg("MARK|" .. name .. "|" .. guid, channel)
         end
     end
 
-    -- Optional party callout with per-mob anti-spam cooldown
-    if MobSniperDB.partyAnnounce and IsInGroup() then
+    -- Optional party/raid chat callout with subtle [MobSniper] tag + coords
+    if MobSniperDB.partyAnnounce then
         if not announcedGUIDs[guid] or (now - announcedGUIDs[guid]) > ANNOUNCE_COOLDOWN then
             announcedGUIDs[guid] = now
-            local channel = IsInRaid() and "RAID" or "PARTY"
-            SafeSendChat("Found " .. name .. "!", channel)
+            local cx, cy
+            if NS.DB and NS.DB.GetPlayerMapCoords then
+                local _, gx, gy = NS.DB.GetPlayerMapCoords()
+                cx, cy = gx, gy
+            end
+            if not cx or not cy then
+                cx = NS.lastSpottedMob and NS.lastSpottedMob.x
+                cy = NS.lastSpottedMob and NS.lastSpottedMob.y
+            end
+            local coordStr = (cx and cy) and string.format(" (%.1f, %.1f)", cx, cy) or ""
+            SafeSendChat(string.format("[MobSniper] {rt8} %s%s", name, coordStr), channel)
         end
     end
-
-    return name
 end
 
 --------------------------------------------------------------------------------
@@ -1010,10 +1046,36 @@ eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 eventFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
 eventFrame:RegisterEvent("QUEST_LOG_UPDATE")
+eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("CVAR_UPDATE")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
 pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_INTERACT_CHANGED")
+
+local questSyncTimer = nil
+local function BroadcastQuestProgress()
+    questSyncTimer = nil
+    if not (IsInGroup and IsInGroup()) or not NS.DB or not NS.DB.GetLocalQuestProgressForSync then return end
+    local channel = (IsInRaid and IsInRaid()) and "RAID" or "PARTY"
+    local rows = NS.DB.GetLocalQuestProgressForSync()
+    for i = 1, math.min(#rows, 25) do
+        local r = rows[i]
+        SafeSendAddonMsg("QP|" .. tostring(r.questID) .. "|" .. r.packed, channel)
+    end
+end
+
+local function ScheduleQuestProgressSync(delay)
+    if not (IsInGroup and IsInGroup()) then return end
+    if questSyncTimer then
+        questSyncTimer:Cancel()
+        questSyncTimer = nil
+    end
+    if C_Timer and C_Timer.NewTimer then
+        questSyncTimer = C_Timer.NewTimer(delay or 1.5, BroadcastQuestProgress)
+    else
+        BroadcastQuestProgress()
+    end
+end
 
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
     if event == "ADDON_LOADED" and arg1 == addonName then
@@ -1047,6 +1109,22 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
                     NS.ShowAlertBanner(mobName .. " (" .. (shortSender or "Party") .. ")", npcID, nil)
                 end
             end
+        elseif kind == "QP" and mobName and guid and NS.DB and NS.DB.RecordTeammateQuestProgress then
+            local qid = tonumber(mobName)
+            if qid and qid > 0 then
+                local objMap = {}
+                for idxStr, fStr, rStr in string.gmatch(guid, "(%d+):(%d+)/(%d+)") do
+                    local oi = tonumber(idxStr)
+                    if oi then
+                        objMap[oi] = { fulfilled = tonumber(fStr) or 0, required = tonumber(rStr) or 1 }
+                    end
+                end
+                if next(objMap) then
+                    NS.DB.RecordTeammateQuestProgress(shortSender, qid, objMap)
+                end
+            end
+        elseif kind == "QREQ" then
+            ScheduleQuestProgressSync(0.6)
         end
     elseif event == "PLAYER_LOGIN" then
         if NS.CreateUI then
@@ -1127,9 +1205,23 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if NS.RefreshSideMap then
             NS.RefreshSideMap()
         end
+    elseif event == "GROUP_ROSTER_UPDATE" then
+        if IsInGroup and IsInGroup() then
+            local channel = (IsInRaid and IsInRaid()) and "RAID" or "PARTY"
+            SafeSendAddonMsg("QREQ", channel)
+            ScheduleQuestProgressSync(1.2)
+        elseif NS.DB and NS.DB.ClearTeammateQuestProgress then
+            NS.DB.ClearTeammateQuestProgress()
+        end
     elseif event == "QUEST_LOG_UPDATE" then
+        if NS.DB and NS.DB.InvalidateActiveQuestCache then
+            NS.DB.InvalidateActiveQuestCache()
+        end
         if NS.OnQuestLogUpdate then
             NS.OnQuestLogUpdate()
+        end
+        if IsInGroup and IsInGroup() then
+            ScheduleQuestProgressSync(1.5)
         end
     elseif event == "CVAR_UPDATE" and arg1 == "ActionButtonUseKeyDown" then
         NS.UpdateButtonClickRegistration()

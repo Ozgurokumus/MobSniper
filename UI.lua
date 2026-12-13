@@ -1193,6 +1193,12 @@ local function CreateTargetButton()
         end
     end)
 
+    btn:HookScript("PostClick", function(self, button)
+        if button == "LeftButton" and not self._isDragging and NS.OnSnipePingClick then
+            NS.OnSnipePingClick()
+        end
+    end)
+
     btn:SetScript("OnHide", function()
         lastBtnModelKey = nil
         lastBtnRetryCount = 0
@@ -2301,7 +2307,7 @@ local function CreateMainFrame()
 
     -- Bottom options row 2 (Party Sharing & Floating UI)
     local cbBell = CreateOptionCheckbox(f, "Party Sync", "partyBell", nil,
-        "Sync Alerts to Party (Addon)", "Silently alerts party/raid members who also have MobSniper installed when you spot a watched mob (triggers their sound & popup).")
+        "Sync Alerts to Party (On Ping)", "Silently alerts party/raid members who also have MobSniper installed when YOU click Snipe or press your keybind to ping a watched mob (never fires on passive scan).")
     cbBell:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 16)
 
     local cbPing = CreateOptionCheckbox(f, "3D Ping", "partyPing", function()
@@ -2310,7 +2316,7 @@ local function CreateMainFrame()
     cbPing:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 1, 16)
 
     local cbParty = CreateOptionCheckbox(f, "Party Chat", "partyAnnounce", nil,
-        "Announce in /party Chat", "Posts a chat message to your party/raid with the mob's name and current zone when you spot a watched mob.")
+        "Announce in /party Chat (On Ping)", "Posts a clean callout with coordinates when YOU click Snipe / ping a watched mob (e.g. \"[MobSniper] {rt8} Mob (45.2, 69.1)\"). Never fires on passive auto-scan.")
     cbParty:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 2, 16)
 
     local cbBtn = CreateOptionCheckbox(f, "Snipe Bar", "showButton", function(checked)
