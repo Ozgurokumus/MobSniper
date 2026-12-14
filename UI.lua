@@ -468,11 +468,12 @@ local function RenderSidePanelState()
     -- Top 3D preview header & model
     if sideState.mode == "MOB" and sideState.mobName then
         local hex = (NS.GetMobColorHex and NS.GetMobColorHex(sideState.mobName)) or "|cffffffff"
-        local tag = sideState.isObject and " |cff44ffcc[Object]|r" or (NS.DB and NS.DB.GetMobRankTag(sideState.mobName) or "")
+        local tag = sideState.isSpot and " |cff66ccff[Location]|r"
+            or (sideState.isObject and " |cff44ffcc[Object]|r" or (NS.DB and NS.DB.GetMobRankTag(sideState.mobName) or ""))
         local lockTag = sideState.locked and " |cff88ffaa[Pinned View]|r" or ""
         previewCard.label:SetText(hex .. sideState.mobName .. "|r" .. tag .. lockTag)
-        local npcID = (not sideState.isObject) and (sideState.npcID or (NS.DB and NS.DB.GetMobNPCID(sideState.mobName))) or nil
-        local liveUnit = (not sideState.isObject and (not npcID or npcID <= 0) and NS.FindLiveUnitForName)
+        local npcID = (not sideState.isObject and not sideState.isSpot) and (sideState.npcID or (NS.DB and NS.DB.GetMobNPCID(sideState.mobName))) or nil
+        local liveUnit = (not sideState.isObject and not sideState.isSpot and (not npcID or npcID <= 0) and NS.FindLiveUnitForName)
             and NS.FindLiveUnitForName(sideState.mobName) or nil
         local modelKey = (npcID and npcID > 0) and npcID or (liveUnit and ("unit:" .. string.lower(sideState.mobName))) or nil
         if modelKey then
@@ -493,7 +494,9 @@ local function RenderSidePanelState()
             previewCard._lastModelID = nil
             previewCard.model:Hide()
             if previewCard.modelOverlay then previewCard.modelOverlay:Hide() end
-            if sideState.isObject then
+            if sideState.isSpot then
+                previewCard.noModelText:SetText("|cff66ccffQuest Location|r\n\nClick Pin Nearest or any marker\nbelow to drop a 3D Waypoint Pin!")
+            elseif sideState.isObject then
                 previewCard.noModelText:SetText("|cff44ffccGround Object / Cache|r\n\nHover in-world to trigger Radar\n& auto-drop a 3D Waypoint Pin!\n\nClick any square below to pin.")
             else
                 previewCard.noModelText:SetText("Custom / player target\n(3D model loads when nearby or targeted)")
@@ -564,7 +567,7 @@ local function RenderSidePanelState()
         if curZone and (curZone.uiMapID or curZone.dungeon) then
             local pinLabel = (sideState.mode == "MOB" and sideState.mobName) or "MobSniper Watch List"
             local empty = curZone.dungeon and "Floor artwork unavailable" or "No map coordinates"
-            previewCard.miniMap:RenderMap(curZone.uiMapID, curZone.entries, empty, pinLabel, curZone.dungeon ~= nil, curZone.floor)
+            previewCard.miniMap:RenderMap(curZone.uiMapID, curZone.entries, empty, pinLabel, curZone.dungeon ~= nil, curZone.floor, curZone.zoneOnly)
         else
             local msg
             if sideState.loading then
@@ -594,24 +597,28 @@ local function RenderSidePanelState()
             elseif dungeon.note then
                 note = dungeon.note
             else
-                note = "No spawn coordinates recorded for this floor"
+                local entTxt = NS.Dungeons and NS.Dungeons.GetEntranceText and NS.Dungeons.GetEntranceText(dungeon)
+                note = entTxt and ("Dungeon-wide target • " .. entTxt) or "Dungeon-wide target (no room pin recorded)"
             end
         end
         previewCard.infoLabel:SetText((dungeon.name or "Dungeon") .. detail .. "\n" .. note)
     elseif curZone then
-        if sideState.mode == "MOB" and sideState.mobName then
+        if curZone.zoneOnly and (curZone.spawnTotal or 0) == 0 then
+            previewCard.infoLabel:SetText(string.format("|cffdddddd%s|r • Zone-wide\n|cff888888No exact coordinates recorded in DB|r", curZone.zoneName or "Zone"))
+        elseif sideState.mode == "MOB" and sideState.mobName then
             local pMap, px, py
             if NS.DB and NS.DB.GetPlayerMapCoords then
                 pMap, px, py = NS.DB.GetPlayerMapCoords()
             end
-            local data = NS.DB and (NS.DB.GetSpawnData and NS.DB.GetSpawnData(sideState.mobName, sideState.npcID, sideState.objectID) or NS.DB.GetMobSpawnData(sideState.mobName, sideState.npcID))
+            local data = NS.DB and (NS.DB.GetSpawnData and NS.DB.GetSpawnData(sideState.mobName, sideState.npcID, sideState.objectID, sideState.exact) or NS.DB.GetMobSpawnData(sideState.mobName, sideState.npcID))
             local nearest = data and NS.DB.FindNearestSpawn(data, pMap, px, py)
             local nearTxt = "Click map to pin"
             if nearest then
                 local ydTxt = nearest.yards and string.format(" (~%d yds)", nearest.yards) or ""
                 nearTxt = string.format("Nearest: %.1f, %.1f%s", nearest.x, nearest.y, ydTxt)
             end
-            previewCard.infoLabel:SetText(string.format("|cffdddddd%s|r • %d spawn%s\n|cff44ddff%s|r", curZone.zoneName or "Zone", curZone.spawnTotal or 0, (curZone.spawnTotal == 1) and "" or "s", nearTxt))
+            local unitNoun = sideState.isSpot and ((curZone.spawnTotal == 1) and "location" or "locations") or ((curZone.spawnTotal == 1) and "spawn" or "spawns")
+            previewCard.infoLabel:SetText(string.format("|cffdddddd%s|r • %d %s\n|cff44ddff%s|r", curZone.zoneName or "Zone", curZone.spawnTotal or 0, unitNoun, nearTxt))
         else
             local nMobs = curZone.entries and #curZone.entries or 0
             previewCard.infoLabel:SetText(string.format("|cffdddddd%s|r • %d target%s (%d spawns)\n|cff888888Scroll: Zoom • Drag: Pan • Click: Pin|r", curZone.zoneName or "Zone", nMobs, nMobs == 1 and "" or "s", curZone.spawnTotal or 0))
@@ -661,13 +668,31 @@ function NS.RefreshPinButtons()
     end
 end
 
-local function ResolvePreviewTarget(mobName, npcID, objectID, isObject, exact)
-    if type(mobName) ~= "string" or mobName == "" then return nil, nil, false, nil end
-    local resolvedIsObj = isObject or objectID ~= nil or (not npcID and NS.IsObjectTarget and NS.IsObjectTarget(mobName))
-    npcID = not resolvedIsObj and (npcID or (NS.DB and NS.DB.GetMobNPCID and NS.DB.GetMobNPCID(mobName))) or nil
+local function ResolvePreviewTarget(mobName, npcID, objectID, isObject, exact, isSpot)
+    if type(mobName) ~= "string" or mobName == "" then return nil, nil, false, nil, false, exact end
+    if not npcID and not objectID and not exact and NS.GetWatchedTargetMeta then
+        local meta = NS.GetWatchedTargetMeta(mobName)
+        if meta then
+            if meta.spotKey then
+                objectID = meta.spotKey
+                isSpot = true
+                exact = true
+            elseif meta.exactObject and (meta.objectIDs or meta.objectID) then
+                objectID = meta.objectIDs or meta.objectID
+                isObject = true
+                exact = true
+            end
+        end
+    end
+    local resolvedIsSpot = isSpot or (type(objectID) == "string" and string.sub(objectID, 1, 5) == "spot:")
+        or (not npcID and not objectID and NS.IsLocationSpot and NS.IsLocationSpot(mobName))
+    local resolvedIsObj = (not resolvedIsSpot) and (isObject or objectID ~= nil or (not npcID and NS.IsObjectTarget and NS.IsObjectTarget(mobName)))
+    npcID = (not resolvedIsObj and not resolvedIsSpot) and (npcID or (NS.DB and NS.DB.GetMobNPCID and NS.DB.GetMobNPCID(mobName))) or nil
     objectID = objectID or (resolvedIsObj and NS.DB and NS.DB.GetObjectIDByName and NS.DB.GetObjectIDByName(mobName)) or nil
     local data = NS.DB and NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, npcID, objectID, exact) or nil
-    return npcID, objectID, resolvedIsObj or (data and data.isObject), data
+    resolvedIsSpot = resolvedIsSpot or (data and data.isSpot == true) or false
+    resolvedIsObj = (not resolvedIsSpot) and (resolvedIsObj or (data and data.isObject == true) or false)
+    return npcID, objectID, resolvedIsObj, data, resolvedIsSpot, exact
 end
 
 local function BuildPreviewZones(mobName, npcID, objectID, isObject, data, dungeonOnly)
@@ -692,8 +717,10 @@ local function BuildPreviewZones(mobName, npcID, objectID, isObject, data, dunge
         zone.spawnTotal = zone.spawnTotal + #dataZone.spawns
     end
     for _, zone in ipairs(data and data.zones or {}) do
-        if not dungeonOnly and not mapped[zone] and zone.hasCoords and zone.uiMapID > 0 then
-            AddSpawns(AddZone(zone.uiMapID, zone.zoneName), zone)
+        if not dungeonOnly and not mapped[zone] and zone.uiMapID > 0 and (zone.hasCoords or zone.zoneOnly) then
+            local z = AddZone(zone.uiMapID, zone.zoneName)
+            z.zoneOnly = zone.zoneOnly
+            AddSpawns(z, zone)
         end
     end
     for _, dungeon in ipairs(dungeons) do
@@ -712,8 +739,11 @@ local function BuildPreviewZones(mobName, npcID, objectID, isObject, data, dunge
                 end
             end
             local mappedSpawns = zone.spawnTotal > 0
+            local fIdx = floor.index or i
             for _, spot in ipairs(spots) do
-                if floor.index and spot.floor and floor.index == spot.floor then
+                local matchesFloor = (spot.uiMapID and floor.uiMapID and spot.uiMapID == floor.uiMapID)
+                    or (not spot.uiMapID and fIdx and spot.floor and fIdx == spot.floor)
+                if matchesFloor then
                     zone.target = true
                     if not mappedSpawns then zone.hint = spot.hint end
                     if not mappedSpawns and spot.x and spot.y then
@@ -749,10 +779,13 @@ local function SelectPreviewZone()
     for i, zone in ipairs(sideState.zones) do
         local currentMap = pMap and pMap == zone.uiMapID
         local isRealOutdoor = (not zone.dungeon) and (zone.spawnTotal or 0) > 0
+        local hasFloorArt = (zone.floor ~= nil) or (zone.uiMapID ~= nil and zone.uiMapID > 0)
         local score = currentMap and 6
             or isRealOutdoor and 5
             or zone.target and 4
             or (zone.spawnTotal or 0) > 0 and 3
+            or (zone.dungeon and hasFloorArt) and 2
+            or (not zone.dungeon and hasFloorArt) and 2
             or zone.dungeon and 1 or 0
         local previousTarget = sideState.zones[sideState.targetFloor]
         if zone.dungeon and (zone.target or (zone.spawnTotal or 0) > 0) and (not previousTarget or (zone.target and not previousTarget.target)) then
@@ -815,7 +848,7 @@ local function ShowWatchListMap()
     sideState.locked = false
     sideState.mobName, sideState.npcID, sideState.objectID = nil, nil, nil
     sideState.item = nil
-    sideState.isObject = false
+    sideState.isObject, sideState.isSpot, sideState.exact = false, false, false
     LoadCombinedPreview(NS.GetWatchList(), function(name)
         local npcID, objectID, isObject, data = ResolvePreviewTarget(name)
         return BuildPreviewZones(name, npcID, objectID, isObject, data)
@@ -831,13 +864,13 @@ NS.RefreshSideMap = function()
     end
 end
 
-local function ShowMobPreview(mobName, npcID, objectID, isObject, forceLock, dungeonOnly, exact)
+local function ShowMobPreview(mobName, npcID, objectID, isObject, forceLock, dungeonOnly, exact, isSpot)
     if not previewCard or not mainFrame or not mobName or mobName == "" then return end
     if not MobSniperDB or (not MobSniperDB.showSidePanel and not dungeonOnly) then return end
     if sideState.locked and not forceLock then return end
 
-    local data
-    npcID, objectID, isObject, data = ResolvePreviewTarget(mobName, npcID, objectID, isObject, exact)
+    local data, resolvedExact
+    npcID, objectID, isObject, data, isSpot, resolvedExact = ResolvePreviewTarget(mobName, npcID, objectID, isObject, exact, isSpot)
     local zones = BuildPreviewZones(mobName, npcID, objectID, isObject, data, dungeonOnly)
     if dungeonOnly then
         if #zones == 0 then return false end
@@ -849,6 +882,7 @@ local function ShowMobPreview(mobName, npcID, objectID, isObject, forceLock, dun
     if forceLock ~= nil then sideState.locked = forceLock end
     sideState.item, sideState.loading, sideState.previewJob = nil, false, nil
     sideState.mobName, sideState.npcID, sideState.objectID, sideState.isObject = mobName, npcID, objectID, isObject
+    sideState.isSpot, sideState.exact = isSpot, resolvedExact
     sideState.zones = zones
     SelectPreviewZone()
     RenderSidePanelState()
@@ -1037,7 +1071,7 @@ local function CreatePreviewCard()
             return
         end
         if sideState.mode == "MOB" and sideState.mobName then
-            NS.Map.PinNearestForMob(sideState.mobName, sideState.npcID, sideState.objectID)
+            NS.Map.PinNearestForMob(sideState.mobName, sideState.npcID, sideState.objectID, sideState.exact)
         else
             local curZone = sideState.zones[sideState.zoneIdx]
             NS.Map.PinNearestFromWatchList(curZone and curZone.uiMapID)
@@ -1086,7 +1120,7 @@ local function CreatePreviewCard()
         if p.miniMap and p.miniMap.zoom and p.miniMap.zoom > 1.05 and p.miniMap.GetViewCenterCoords then
             viewX, viewY = p.miniMap:GetViewCenterCoords()
         end
-        NS.Map.OpenWorldMapToMob(sideState.mobName, sideState.npcID, zMapID, sideState.objectID, viewX, viewY)
+        NS.Map.OpenWorldMapToMob(sideState.mobName, sideState.npcID, zMapID, sideState.objectID, viewX, viewY, sideState.exact)
     end)
     openMapBtn:HookScript("OnEnter", function(selfBtn)
         GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
@@ -2277,10 +2311,18 @@ local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
                 sub.model:Hide()
                 sub.model._loadedNPCID = nil
                 sub.icon:Show()
-                sub.icon:SetTexture(NS.DB.GetMobIcon(mobName))
-                local subObjID = typed and source.objectID or nil
-                local subIsObj = subObjID ~= nil or (not (typed and source.npcID) and NS.IsObjectTarget(mobName))
-                local subID = not subIsObj and ((typed and source.npcID) or NS.DB.GetMobNPCID(mobName)) or nil
+                local subSpotKey = typed and source.spotKey or nil
+                local subIsSpot = (typed and source.isSpot == true) or (subSpotKey ~= nil)
+                local subObjID = (not subIsSpot) and typed and (source.objectIDs or source.objectID) or nil
+                local subIsObj = (not subIsSpot) and (subObjID ~= nil or (typed and source.isObject == true) or (not (typed and source.npcID) and NS.IsObjectTarget(mobName)))
+                local subID = (not subIsObj and not subIsSpot) and ((typed and source.npcID) or NS.DB.GetMobNPCID(mobName)) or nil
+                if subIsSpot and NS.DB.GetLocationIcon then
+                    sub.icon:SetTexture(NS.DB.GetLocationIcon())
+                elseif subIsObj and NS.DB.GetObjectIcon then
+                    sub.icon:SetTexture(NS.DB.GetObjectIcon())
+                else
+                    sub.icon:SetTexture(NS.DB.GetMobIcon(mobName))
+                end
                 if subID then
                     activeResultModelRows[#activeResultModelRows + 1] = {
                         model = sub.model,
@@ -2290,10 +2332,13 @@ local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
                         botY = yOffset + 30,
                     }
                 end
-                sub.label:SetText(mobName .. (subIsObj and " |cff44ffcc[Object]|r" or NS.DB.GetMobRankTag(mobName)))
+                local displayName = (typed and source.displayLabel) or mobName
+                local subTag = subIsSpot and " |cff66ccff[Location]|r"
+                    or (subIsObj and " |cff44ffcc[Object]|r" or NS.DB.GetMobRankTag(mobName))
+                sub.label:SetText(displayName .. subTag)
                 sub.cb:SetChecked(NS.IsWatchedMob(mobName))
                 sub.cb:SetScript("OnClick", function()
-                    NS.ToggleMob(mobName, subIsObj, item)
+                    NS.ToggleMob(mobName, subIsObj, item, typed and source or nil)
                 end)
                 sub.pinBtn._mobName = mobName
                 local subPinned = NS.Map and NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName)
@@ -2304,13 +2349,13 @@ local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
                     if NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName) then
                         NS.Map.ClearWaypoint()
                     else
-                        NS.Map.PinNearestForMob(mobName, subID, subObjID, typed)
+                        NS.Map.PinNearestForMob(mobName, subID, subSpotKey or subObjID, typed)
                     end
                 end)
                 sub:EnableMouse(true)
                 sub:SetScript("OnEnter", function()
                     sub:SetBackdropColor(BG_ROW_HL[1], BG_ROW_HL[2], BG_ROW_HL[3], BG_ROW_HL[4])
-                    ShowMobPreview(mobName, subID, subObjID, subIsObj, nil, nil, typed)
+                    ShowMobPreview(mobName, subID, subSpotKey or subObjID, subIsObj, nil, nil, typed, subIsSpot)
                 end)
                 sub:SetScript("OnLeave", function()
                     sub:SetBackdropColor(BG_SUB[1], BG_SUB[2], BG_SUB[3], BG_SUB[4])
@@ -2553,9 +2598,19 @@ function NS.RefreshWatchListUI()
         row.model:Hide()
         row.model._loadedNPCID = nil
         row.icon:Show()
-        row.icon:SetTexture(NS.DB.GetMobIcon(mobName))
-        local wIsObj = NS.IsObjectTarget and NS.IsObjectTarget(mobName)
-        local wID = (not wIsObj) and (NS.DB and NS.DB.GetMobNPCID(mobName)) or nil
+        local wMeta = NS.GetWatchedTargetMeta and NS.GetWatchedTargetMeta(mobName) or nil
+        local wIsSpot = (wMeta and wMeta.isSpot == true) or (NS.IsLocationSpot and NS.IsLocationSpot(mobName)) or false
+        local wIsObj = (not wIsSpot) and NS.IsObjectTarget and NS.IsObjectTarget(mobName) or false
+        local wObjID = (wMeta and wMeta.spotKey) or (wMeta and wMeta.exactObject and (wMeta.objectIDs or wMeta.objectID)) or nil
+        local wExact = (wObjID ~= nil)
+        local wID = (not wIsObj and not wIsSpot) and ((wMeta and wMeta.npcID) or (NS.DB and NS.DB.GetMobNPCID(mobName))) or nil
+        if wIsSpot and NS.DB.GetLocationIcon then
+            row.icon:SetTexture(NS.DB.GetLocationIcon())
+        elseif wIsObj and NS.DB.GetObjectIcon then
+            row.icon:SetTexture(NS.DB.GetObjectIcon())
+        else
+            row.icon:SetTexture(NS.DB.GetMobIcon(mobName))
+        end
         if wID then
             activeWatchModelRows[#activeWatchModelRows + 1] = {
                 model = row.model,
@@ -2568,17 +2623,18 @@ function NS.RefreshWatchListUI()
         row.label:SetText(mobName)
         row:EnableMouse(true)
         row:SetScript("OnEnter", function(self)
-            ShowMobPreview(mobName, wID, nil, wIsObj)
-            local objectID = wIsObj and NS.DB and NS.DB.GetObjectIDByName and NS.DB.GetObjectIDByName(mobName) or nil
-            local dungeons = (NS.Dungeons and NS.Dungeons.GetTargetLocations and NS.Dungeons.GetTargetLocations(mobName, NS.DB and NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, wID, objectID), objectID, wID)) or {}
+            ShowMobPreview(mobName, wID, wObjID, wIsObj, nil, nil, wExact, wIsSpot)
+            local objectID = (not wIsSpot) and (wObjID or (wIsObj and NS.DB and NS.DB.GetObjectIDByName and NS.DB.GetObjectIDByName(mobName))) or nil
+            local spawnData = NS.DB and NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, wID, wObjID or objectID, wExact) or nil
+            local dungeons = (not wIsSpot and NS.Dungeons and NS.Dungeons.GetTargetLocations and NS.Dungeons.GetTargetLocations(mobName, spawnData, objectID, wID)) or {}
             local sources = {}
             for id, title in pairs((NS.GetWatchQuestSources and NS.GetWatchQuestSources(mobName)) or {}) do sources[id] = title end
             for _, dungeon in ipairs(dungeons) do
                 for id, title in pairs(dungeon.quests or {}) do sources[id] = sources[id] or title end
             end
-            local quests = NS.DB and NS.DB.GetActiveQuestProgressForTarget and NS.DB.GetActiveQuestProgressForTarget(mobName, wID, objectID, sources) or {}
+            local quests = NS.DB and NS.DB.GetActiveQuestProgressForTarget and NS.DB.GetActiveQuestProgressForTarget(mobName, wID, type(objectID) == "number" and objectID or nil, sources) or {}
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-            GameTooltip:AddLine(mobName, mr, mg, mb)
+            GameTooltip:AddLine(mobName .. (wIsSpot and " |cff66ccff[Location]|r" or (wIsObj and " |cff44ffcc[Object]|r" or "")), mr, mg, mb)
             local canOpenDungeon = false
             for idx = 1, math.min(#dungeons, 3) do
                 local dungeon = dungeons[idx]
@@ -2607,14 +2663,14 @@ function NS.RefreshWatchListUI()
         end)
         row:SetScript("OnMouseUp", function(_, button)
             if button == "RightButton" then
-                if NS.ShowDungeonPreview(mobName, wID) then GameTooltip:Hide() end
+                if not wIsSpot and NS.ShowDungeonPreview(mobName, wID, wObjID, wExact) then GameTooltip:Hide() end
                 return
             end
             if button ~= "LeftButton" then return end
             if sideState.locked and sideState.mobName == mobName then
                 ShowWatchListMap()
             else
-                ShowMobPreview(mobName, wID, nil, wIsObj, true)
+                ShowMobPreview(mobName, wID, wObjID, wIsObj, true, nil, wExact, wIsSpot)
             end
         end)
         row:SetScript("OnLeave", function(self)
@@ -2629,7 +2685,7 @@ function NS.RefreshWatchListUI()
             if NS.Map.IsMobPinned and NS.Map.IsMobPinned(mobName) then
                 NS.Map.ClearWaypoint()
             else
-                NS.Map.PinNearestForMob(mobName, wID)
+                NS.Map.PinNearestForMob(mobName, wID, wObjID, wExact)
             end
         end)
         row.up:SetAlpha(i > 1 and 1 or 0.35)

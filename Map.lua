@@ -477,7 +477,7 @@ local function PanAndZoomWorldMap(uiMapID, normX, normY, zoomFrac, span)
     end
 end
 
-function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focusX, focusY)
+function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focusX, focusY, exact)
     local targetMap = preferredUiMapID
     local fx, fy, zoomFrac, spawnSpan = focusX, focusY, 0.72, 6
     local beaconX, beaconY = nil, nil
@@ -487,7 +487,7 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
     end
 
     if NS.DB and mobName then
-        local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, npcID, objectID) or NS.DB.GetMobSpawnData(mobName, npcID)
+        local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName, npcID, objectID, exact) or NS.DB.GetMobSpawnData(mobName, npcID, exact)
         if data and data.zones then
             local zMap, cx, cy, zf, sp, bx, by = ComputeSpawnFocus(data.zones, preferredUiMapID, pMap, px, py)
             if zMap then
@@ -504,7 +504,7 @@ function Map.OpenWorldMapToMob(mobName, npcID, preferredUiMapID, objectID, focus
                 end
             end
         end
-        if not fx and NS.ShowDungeonPreview and NS.ShowDungeonPreview(mobName, npcID, objectID) then
+        if not fx and NS.ShowDungeonPreview and NS.ShowDungeonPreview(mobName, npcID, objectID, exact) then
             return true
         end
     elseif NS.DB and NS.GetWatchList then
@@ -791,7 +791,8 @@ local function AcquireWorldPin(idx)
         SetPinHovered(self, true)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         local r, g, b = d.r, d.g, d.b
-        local tag = d.isObject and " |cff44ffcc[Object]|r" or (NS.DB and NS.DB.GetMobRankTag(d.mobName) or "")
+        local tag = d.isSpot and " |cff66ccff[Location]|r"
+            or (d.isObject and " |cff44ffcc[Object]|r" or (NS.DB and NS.DB.GetMobRankTag(d.mobName) or ""))
         GameTooltip:AddLine(d.mobName .. tag, r, g, b)
         local distStr = ""
         if NS.DB and NS.DB.GetPlayerMapCoords and NS.DB.ComputeDistanceYards then
@@ -1218,7 +1219,7 @@ local function UpdateWorldLegend(entries, uiMapID)
                 if Map.IsMobPinned(d.mobName) then
                     Map.ClearWaypoint()
                 else
-                    Map.PinNearestForMob(d.mobName, d.npcID, d.objectID)
+                    Map.PinNearestForMob(d.mobName, d.npcID, d.objectID, d.exact)
                 end
             end)
             row.pinBtn = pinBtn
@@ -1250,7 +1251,7 @@ local function UpdateWorldLegend(entries, uiMapID)
                 if d then
                     hiddenMobs[string.lower(d.mobName)] = nil
                     worldDirty = true
-                    Map.OpenWorldMapToMob(d.mobName, d.npcID, d.uiMapID or worldShownMapId, d.objectID)
+                    Map.OpenWorldMapToMob(d.mobName, d.npcID, d.uiMapID or worldShownMapId, d.objectID, nil, nil, d.exact)
                 end
             end)
             row.goBtn = goBtn
@@ -1439,7 +1440,8 @@ local function RedrawWorldMap()
     for _, mobName in ipairs(watchList) do
         local data = NS.DB.GetSpawnData and NS.DB.GetSpawnData(mobName) or NS.DB.GetMobSpawnData(mobName)
         if data and data.zones then
-            local isObj = data.isObject or (NS.IsObjectTarget and NS.IsObjectTarget(mobName))
+            local isSpot = data.isSpot or (NS.IsLocationSpot and NS.IsLocationSpot(mobName))
+            local isObj = (not isSpot) and (data.isObject or (NS.IsObjectTarget and NS.IsObjectTarget(mobName)))
             local r, g, b = NS.GetMobColor(mobName)
             for _, z in ipairs(data.zones) do
                 if z.hasCoords and z.uiMapID and z.uiMapID > 0 and (z.uiMapID == mapID or isStitched) then
@@ -1451,12 +1453,17 @@ local function RedrawWorldMap()
                     if zoneVisible then
                         if not seenLegendMob[mobName] then
                             seenLegendMob[mobName] = true
+                            local wMeta = NS.GetWatchedTargetMeta and NS.GetWatchedTargetMeta(mobName) or nil
+                            local exactObj = (wMeta and (wMeta.spotKey ~= nil or wMeta.exactObject == true)) or false
+                            local legendObjID = (wMeta and (wMeta.spotKey or (wMeta.exactObject and (wMeta.objectIDs or wMeta.objectID)))) or data.spotKey or data.objectID
                             legendEntries[#legendEntries + 1] = {
                                 mobName = mobName,
                                 npcID = data.npcID,
-                                objectID = data.objectID,
+                                objectID = legendObjID,
+                                exact = exactObj,
                                 uiMapID = z.uiMapID,
                                 isObject = isObj,
+                                isSpot = isSpot,
                                 r = r, g = g, b = b,
                                 spawnCount = #z.spawns,
                             }
@@ -1497,8 +1504,9 @@ local function RedrawWorldMap()
                                     pin._data = {
                                         mobName = mobName,
                                         npcID = data.npcID,
-                                        objectID = data.objectID,
+                                        objectID = data.spotKey or data.objectID,
                                         isObject = isObj,
+                                        isSpot = isSpot,
                                         uiMapID = z.uiMapID,
                                         x = c.x,
                                         y = c.y,
@@ -2394,6 +2402,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
             end
         end
         if art and art.fileIDs then return LoadTiledArt(art.fileIDs, 1002, 668, 256, 256) end
+        if art and type(art.tiles) == "table" then return LoadTiledArt(art.tiles, 1002, 668, 256, 256) end
         if art and type(art.tiles) == "string" then
             local paths = {}
             for i = 1, 12 do paths[i] = art.tiles .. i end
@@ -2416,7 +2425,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
     end
 
     -- `mobEntries` = array of { mobName, r, g, b, isObject, spawns = {{x,y},...}, waypoints = {{{x,y},...},...} }
-    function box:RenderMap(uiMapID, mobEntries, emptyMessage, label, isDungeon, floor)
+    function box:RenderMap(uiMapID, mobEntries, emptyMessage, label, isDungeon, floor, allowEmptyArt)
         self:ClearOverlays()
         self.currentLabel = label
         self._isDungeon = isDungeon
@@ -2426,7 +2435,7 @@ function Map.CreateMiniMapWidget(parent, width, height)
         zoomOutBtn:SetPoint("RIGHT", isDungeon and focusBtn or satBtn, "LEFT", -2, 0)
 
         if (isDungeon and not hasArt) or (not hasArt and (not uiMapID or uiMapID <= 0))
-            or not mobEntries or (#mobEntries == 0 and not isDungeon) then
+            or not mobEntries or (#mobEntries == 0 and not isDungeon and not allowEmptyArt) then
             self._entries = nil
             self:ResetZoom()
             emptyText:SetText(emptyMessage or "No map coordinates available")

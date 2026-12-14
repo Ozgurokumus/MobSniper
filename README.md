@@ -2,6 +2,28 @@
 
 Mob & ground object scanner, interactive 3D creature inspector, color-coded World Map / Minimap spawn overlay, and one-click/keybind targeter for **World of Warcraft: Forever (1.60.x)**.
 
+## Screenshots
+
+### Main Window, Watch List & 3D Spawn Map Preview
+Search across **My Quests**, **Quest**, **Drop**, **Mob**, **Object**, **Players**, **Recent**, and **Saved** tabs while inspecting interactive 3D creature models and zoomable spawn maps with nearest coordinates and 1-click 3D waypoints.
+
+![MobSniper Main Window and 3D Spawn Map](screenshots/main-window-3d-spawn-map.png)
+
+### Quest Target Breakdown & Multi-Floor Dungeon Maps
+Expand active or database quests to toggle individual mob, ground object, or quest location targets, preview multi-floor dungeon and raid maps (with **ForeverDungeonJournal** integration), and hover pins for live quest progress.
+
+![Quest Targets and Multi-Floor Dungeon Map](screenshots/quest-targets-dungeon-map.png)
+
+### Class & Level Player Radar
+Track players matching custom class, level range, and faction/hostility combos, save reusable radar presets, and inspect live 3D player previews.
+
+![Class and Level Player Radar](screenshots/player-class-level-radar.png)
+
+### Live Detection Banner & Floating SNIPE Bar
+Get instant on-screen `FOUND:` alerts with clickable 3D portraits on the floating **SNIPE** bar for one-click/keybind targeting, skull marking, and 3D pings.
+
+![Live Detection Alert Banner and Floating SNIPE Bar](screenshots/live-detection-snipe-bar.png)
+
 ## Installation
 1. Install via **CurseForge** or copy the `MobSniper` folder into your WoW: Forever AddOns folder:
    ```

@@ -5,8 +5,9 @@ _G["BINDING_NAME_CLICK MobSniperTargetBtn:LeftButton"] = "Target Watched Mob"
 
 local DEFAULTS = {
     dbVersion = 4,
-    watchList = {},       -- ordered array of mob / ground object names
+    watchList = {},       -- ordered array of mob / ground object / location names
     watchedObjects = {},  -- [lowerName] = true for ground objects (excluded from /tar macro)
+    watchedTargets = {},  -- [lowerName] = { isObject?, isSpot?, spotKey?, questID?, npcID?, objectID?, objectIDs?, exactObject? }
     watchQuests = {},     -- [lowerName][questID] = title of the quest used to add the target
     npcIDs = {},          -- [lowerName] = npcID persistent cache so 3D portraits load instantly after /reload
     favoriteSearches = {}, -- array of { query = string, mode = string }
@@ -104,7 +105,9 @@ local pendingCallout
 local unreadableCalloutAt
 
 NS.currentNearbyMob = nil   -- mob currently visible alive on a nameplate/target/group target
-NS.lastSpottedMob = nil     -- { name = string, time = number, source = string }
+NS.currentNearbyIsPlayer = false
+NS.currentNearbyPlayers = {} -- array of { name = fullName, shortName = shortName } currently visible
+NS.lastSpottedMob = nil     -- { name = string, shortName = string, time = number, source = string }
 
 local function Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cff00ff88[MobSniper]|r " .. tostring(msg))
@@ -254,9 +257,36 @@ function NS.ApplyObjectGlowCVars(enable, silent)
     end
 end
 
-function NS.IsObjectTarget(name)
+function NS.GetWatchedTargetMeta(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    if not MobSniperDB or type(MobSniperDB.watchedTargets) ~= "table" then return nil end
+    return MobSniperDB.watchedTargets[string.lower(name)]
+end
+
+function NS.IsLocationSpot(name)
     if type(name) ~= "string" or name == "" then return false end
     local lower = string.lower(name)
+    if MobSniperDB and type(MobSniperDB.watchedTargets) == "table" then
+        local meta = MobSniperDB.watchedTargets[lower]
+        if meta and meta.isSpot then return true end
+    end
+    if NS.DB and NS.DB.IsKnownSpotName and NS.DB.IsKnownSpotName(name) then
+        return true
+    end
+    return false
+end
+
+function NS.IsObjectTarget(name)
+    if type(name) ~= "string" or name == "" then return false end
+    if NS.IsLocationSpot(name) then return false end
+    local lower = string.lower(name)
+    if MobSniperDB and type(MobSniperDB.watchedTargets) == "table" then
+        local meta = MobSniperDB.watchedTargets[lower]
+        if meta then
+            if meta.isObject == true then return true end
+            if meta.isObject == false then return false end
+        end
+    end
     if MobSniperDB and type(MobSniperDB.watchedObjects) == "table" and MobSniperDB.watchedObjects[lower] then
         return true
     end
@@ -578,6 +608,15 @@ function NS.IgnorePlayer(name)
 
     if NS.currentNearbyMob and NS.IsPlayerIgnored(NS.currentNearbyMob) then
         NS.currentNearbyMob = nil
+        NS.currentNearbyIsPlayer = false
+    end
+    if type(NS.currentNearbyPlayers) == "table" then
+        for i = #NS.currentNearbyPlayers, 1, -1 do
+            local p = NS.currentNearbyPlayers[i]
+            if p and ((p.name and NS.IsPlayerIgnored(p.name)) or (p.shortName and NS.IsPlayerIgnored(p.shortName))) then
+                table.remove(NS.currentNearbyPlayers, i)
+            end
+        end
     end
     if NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.IsPlayerIgnored(NS.lastSpottedMob.name) then
         NS.lastSpottedMob = nil
@@ -620,9 +659,15 @@ end
 function NS.BuildMacroText()
     local list = MobSniperDB.watchList
     local hasWatch = type(list) == "table" and #list > 0
+    local playerFilterActive = NS.IsPlayerFilterActive()
     local spotted = NS.currentNearbyMob or (NS.lastSpottedMob and NS.lastSpottedMob.name)
-    local spottedIsPlayer = NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.lastSpottedMob.name == spotted
-    if not hasWatch and not spottedIsPlayer then
+    local hasNearbyPlayers = playerFilterActive and type(NS.currentNearbyPlayers) == "table" and #NS.currentNearbyPlayers > 0
+    local lastSpottedIsPlayer = playerFilterActive and NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.lastSpottedMob.name and not NS.IsPlayerIgnored(NS.lastSpottedMob.name)
+    local spottedIsPlayer = playerFilterActive and (
+        (NS.currentNearbyMob and NS.currentNearbyIsPlayer and not NS.IsPlayerIgnored(NS.currentNearbyMob))
+        or (lastSpottedIsPlayer and NS.lastSpottedMob.name == spotted)
+    )
+    if not hasWatch and not spottedIsPlayer and not hasNearbyPlayers and not lastSpottedIsPlayer then
         return ""
     end
 
@@ -642,23 +687,44 @@ function NS.BuildMacroText()
         end
     end
 
-    -- Prioritize whatever was spotted first (watched mob OR matched player), then follow Watch List order
-    -- Skip ground objects (WoW engine cannot /tar GameObjects) so they never waste macro budget
+    -- Prioritize whatever was spotted first (watched mob OR matched player(s)), then follow Watch List order.
+    -- For players, include both full name (e.g. FirstName Surname) and short name fallback so /tar always resolves.
+    -- Skip ground objects (WoW engine cannot /tar GameObjects) so they never waste macro budget.
     local ordered = {}
-    local spottedLower = nil
-    if spotted and spotted ~= "" then
-        if spottedIsPlayer and NS.IsPlayerFilterActive() then
-            ordered[#ordered + 1] = spotted
-            spottedLower = string.lower(spotted)
-        elseif NS.IsWatchedMob(spotted) and not NS.IsObjectTarget(spotted) then
-            spottedLower = string.lower(spotted)
-            ordered[#ordered + 1] = watchLookup[spottedLower]
+    local seenTarget = {}
+    local function AddTarget(tName)
+        if not tName or tName == "" then return end
+        local low = string.lower(tName)
+        if seenTarget[low] then return end
+        seenTarget[low] = true
+        ordered[#ordered + 1] = tName
+    end
+    local function AddPlayerTarget(fullName, shortName)
+        if fullName and fullName ~= "" and not NS.IsPlayerIgnored(fullName) then
+            AddTarget(fullName)
+        end
+        if shortName and shortName ~= "" and shortName ~= fullName and not NS.IsPlayerIgnored(shortName) then
+            AddTarget(shortName)
+        end
+    end
+
+    if spotted and spotted ~= "" and not spottedIsPlayer and NS.IsWatchedMob(spotted) and not NS.IsObjectTarget(spotted) and not NS.IsLocationSpot(spotted) then
+        AddTarget(watchLookup[string.lower(spotted)] or spotted)
+    end
+    if playerFilterActive then
+        if hasNearbyPlayers then
+            for _, p in ipairs(NS.currentNearbyPlayers) do
+                AddPlayerTarget(p.name, p.shortName)
+            end
+        end
+        if lastSpottedIsPlayer then
+            AddPlayerTarget(NS.lastSpottedMob.name, NS.lastSpottedMob.shortName)
         end
     end
     if hasWatch then
         for _, mobName in ipairs(list) do
-            if not NS.IsObjectTarget(mobName) and (not spottedLower or string.lower(mobName) ~= spottedLower) then
-                ordered[#ordered + 1] = mobName
+            if not NS.IsObjectTarget(mobName) and not NS.IsLocationSpot(mobName) then
+                AddTarget(mobName)
             end
         end
     end
@@ -747,11 +813,13 @@ function NS.UpdateButtonClickRegistration()
 end
 
 local function NotifyWatchListChanged()
-    if NS.lastSpottedMob and not NS.IsWatchedMob(NS.lastSpottedMob.name) then
+    local playerFilterActive = NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()
+    if NS.lastSpottedMob and not (NS.lastSpottedMob.isPlayer and playerFilterActive) and not NS.IsWatchedMob(NS.lastSpottedMob.name) then
         NS.lastSpottedMob = nil
     end
-    if NS.currentNearbyMob and not NS.IsWatchedMob(NS.currentNearbyMob) then
+    if NS.currentNearbyMob and not (NS.currentNearbyIsPlayer and playerFilterActive) and not NS.IsWatchedMob(NS.currentNearbyMob) then
         NS.currentNearbyMob = nil
+        NS.currentNearbyIsPlayer = false
     end
     NS.UpdateSecureButton()
     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
@@ -894,22 +962,94 @@ function NS.GetWatchQuestSources(name)
     return MobSniperDB.watchQuests[string.lower(name)]
 end
 
-function NS.AddMob(name, silent, isObject, quest)
+local function RememberWatchTargetMeta(lower, source, isObject, quest)
+    if not MobSniperDB or type(lower) ~= "string" or lower == "" then return end
+    if type(MobSniperDB.watchedTargets) ~= "table" then MobSniperDB.watchedTargets = {} end
+    if type(MobSniperDB.watchedObjects) ~= "table" then MobSniperDB.watchedObjects = {} end
+
+    if type(source) == "table" then
+        if source.isSpot or source.spotKey then
+            MobSniperDB.watchedObjects[lower] = nil
+            MobSniperDB.watchedTargets[lower] = {
+                isSpot = true,
+                spotKey = source.spotKey,
+                questID = source.questID or (quest and quest.questID) or nil,
+            }
+            return
+        end
+        local srcIsObj = source.isObject or source.objectID ~= nil or source.objectIDs ~= nil
+        if srcIsObj then
+            MobSniperDB.watchedObjects[lower] = true
+            local incomingIDs = {}
+            if type(source.objectIDs) == "table" then
+                for _, oid in ipairs(source.objectIDs) do
+                    if type(oid) == "number" and oid > 0 then incomingIDs[#incomingIDs + 1] = oid end
+                end
+            elseif type(source.objectID) == "number" and source.objectID > 0 then
+                incomingIDs[1] = source.objectID
+            end
+            local existing = MobSniperDB.watchedTargets[lower]
+            if #incomingIDs > 0 then
+                local merged, seen = {}, {}
+                if existing and existing.exactObject then
+                    if type(existing.objectIDs) == "table" then
+                        for _, oid in ipairs(existing.objectIDs) do
+                            if not seen[oid] then seen[oid] = true; merged[#merged + 1] = oid end
+                        end
+                    elseif type(existing.objectID) == "number" and not seen[existing.objectID] then
+                        seen[existing.objectID] = true; merged[#merged + 1] = existing.objectID
+                    end
+                end
+                for _, oid in ipairs(incomingIDs) do
+                    if not seen[oid] then seen[oid] = true; merged[#merged + 1] = oid end
+                end
+                MobSniperDB.watchedTargets[lower] = {
+                    isObject = true,
+                    exactObject = true,
+                    objectID = merged[1],
+                    objectIDs = (#merged > 1) and merged or nil,
+                }
+            else
+                MobSniperDB.watchedTargets[lower] = { isObject = true }
+            end
+            return
+        end
+        -- Explicit non-object mob/NPC source
+        MobSniperDB.watchedObjects[lower] = nil
+        MobSniperDB.watchedTargets[lower] = {
+            isObject = false,
+            npcID = (type(source.npcID) == "number" and source.npcID > 0) and source.npcID or nil,
+        }
+        return
+    end
+
+    if isObject then
+        MobSniperDB.watchedObjects[lower] = true
+        -- Adding generically from Object tab clears quest-scoped exactObject restriction
+        if MobSniperDB.watchedTargets[lower] and MobSniperDB.watchedTargets[lower].exactObject then
+            MobSniperDB.watchedTargets[lower] = { isObject = true }
+        end
+    end
+end
+
+function NS.AddMob(name, silent, isObject, quest, source)
     if type(name) ~= "string" then return false end
     name = name:match("^%s*(.-)%s*$")
     if name == "" then return false end
 
     local lower = string.lower(name)
     RememberWatchQuest(lower, quest)
+    RememberWatchTargetMeta(lower, source, isObject, quest)
     if watchLookup[lower] then
-        if isObject and MobSniperDB.watchedObjects then
-            MobSniperDB.watchedObjects[lower] = true
-        end
         return false
     end
 
-    if isObject or (NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
-        MobSniperDB.watchedObjects[lower] = true
+    local isSpot = (type(source) == "table" and (source.isSpot or source.spotKey ~= nil)) or false
+    if not isSpot then
+        local explicitMob = (type(source) == "table" and not source.isObject and not source.objectID and not source.objectIDs)
+        if isObject or (not explicitMob and NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
+            MobSniperDB.watchedObjects[lower] = true
+        end
     end
 
     table.insert(MobSniperDB.watchList, name)
@@ -922,12 +1062,12 @@ function NS.AddMob(name, silent, isObject, quest)
     return true
 end
 
-function NS.ToggleMob(name, isObject, quest)
+function NS.ToggleMob(name, isObject, quest, source)
     if NS.IsWatchedMob(name) then
         NS.RemoveMob(name)
         return false
     else
-        NS.AddMob(name, true, isObject, quest)
+        NS.AddMob(name, true, isObject, quest, source)
         return true
     end
 end
@@ -943,21 +1083,45 @@ function NS.AddMobs(mobs, replaceExisting, isObject, quest)
         if type(MobSniperDB.watchedObjects) == "table" then
             wipe(MobSniperDB.watchedObjects)
         end
+        if type(MobSniperDB.watchedTargets) == "table" then
+            wipe(MobSniperDB.watchedTargets)
+        end
+    end
+    local sourceByLower = nil
+    if type(quest) == "table" and type(quest.sources) == "table" then
+        sourceByLower = {}
+        for _, src in ipairs(quest.sources) do
+            if type(src) == "table" and type(src.name) == "string" and src.name ~= "" then
+                local sl = string.lower(src.name)
+                if not sourceByLower[sl] then
+                    sourceByLower[sl] = src
+                end
+            end
+        end
     end
     local added = 0
     for _, name in ipairs(mobs) do
         if type(name) == "string" then
             name = name:match("^%s*(.-)%s*$")
             local lower = string.lower(name)
-            if name ~= "" then RememberWatchQuest(lower, quest) end
-            if name ~= "" and not watchLookup[lower] then
-                if isObject or (NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
-                    MobSniperDB.watchedObjects[lower] = true
+            if name ~= "" then
+                local src = sourceByLower and sourceByLower[lower] or nil
+                local targetIsObj = (src and (src.isObject or src.objectID ~= nil or src.objectIDs ~= nil)) or (isObject == true)
+                local targetIsSpot = (src and (src.isSpot or src.spotKey ~= nil)) or false
+                RememberWatchQuest(lower, quest)
+                RememberWatchTargetMeta(lower, src, targetIsObj, quest)
+                if not watchLookup[lower] then
+                    if not targetIsSpot then
+                        local explicitMob = (src ~= nil and not targetIsObj)
+                        if targetIsObj or (not explicitMob and NS.DB and NS.DB.IsKnownObjectName and NS.DB.IsKnownObjectName(name)) then
+                            MobSniperDB.watchedObjects[lower] = true
+                        end
+                    end
+                    table.insert(MobSniperDB.watchList, name)
+                    watchLookup[lower] = name
+                    NS.RecordRecentSnipe(name, { kind = "watched", isObject = MobSniperDB.watchedObjects[lower] })
+                    added = added + 1
                 end
-                table.insert(MobSniperDB.watchList, name)
-                watchLookup[lower] = name
-                NS.RecordRecentSnipe(name, { kind = "watched", isObject = MobSniperDB.watchedObjects[lower] })
-                added = added + 1
             end
         end
     end
@@ -976,6 +1140,9 @@ function NS.RemoveMob(name)
     end
     if type(MobSniperDB.watchedObjects) == "table" then
         MobSniperDB.watchedObjects[lower] = nil
+    end
+    if type(MobSniperDB.watchedTargets) == "table" then
+        MobSniperDB.watchedTargets[lower] = nil
     end
     if type(MobSniperDB.watchQuests) == "table" then
         MobSniperDB.watchQuests[lower] = nil
@@ -1001,10 +1168,15 @@ function NS.ClearWatchList()
     if type(MobSniperDB.watchedObjects) == "table" then
         wipe(MobSniperDB.watchedObjects)
     end
+    if type(MobSniperDB.watchedTargets) == "table" then
+        wipe(MobSniperDB.watchedTargets)
+    end
     wipe(alertedGUIDs)
     wipe(announcedGUIDs)
     wipe(alertedObjectSpots)
     NS.currentNearbyMob = nil
+    NS.currentNearbyIsPlayer = false
+    wipe(NS.currentNearbyPlayers)
     NS.lastSpottedMob = nil
     NotifyWatchListChanged()
     Print("Watch list cleared.")
@@ -1154,7 +1326,7 @@ local function GetBestUnitName(unit)
             end
         end
     end
-    return name
+    return name, isPlayerMatch, shortName
 end
 NS.GetBestUnitName = GetBestUnitName
 
@@ -1294,7 +1466,7 @@ local function CheckUnit(unit)
 
     local prevSpotted = NS.lastSpottedMob and NS.lastSpottedMob.name
     NS.lastSpottedMob = {
-        name = name, time = now, npcID = npcID, unit = unit,
+        name = name, shortName = shortName, time = now, npcID = npcID, unit = unit,
         isPlayer = isPlayerMatch, classFile = pClassFile, className = pClassDisplay, level = pLevel,
         faction = pFaction, engFaction = pEngFac, relation = pRelation,
     }
@@ -1340,7 +1512,7 @@ local function CheckUnit(unit)
         end
     end
 
-    return name
+    return name, isPlayerMatch, shortName
 end
 
 local function GetWatchedTargetName()
@@ -1388,7 +1560,7 @@ function NS.OnSnipePingClick()
         -- If there is a single targetable mob on the Watch List, use it cleanly.
         local singleMob = nil
         for _, m in ipairs(MobSniperDB.watchList or {}) do
-            if not NS.IsObjectTarget(m) then
+            if not NS.IsObjectTarget(m) and not NS.IsLocationSpot(m) then
                 if singleMob then singleMob = false; break else singleMob = m end
             end
         end
@@ -1489,8 +1661,8 @@ local function OnGroundObjectSpotted(objName)
     local pinX, pinY = px, py
 
     -- Snap pin to nearest known QuestieDB spawn within 3.5 map units if available
-    if uiMapID and px and py and NS.DB and NS.DB.GetObjectSpawnData and NS.DB.FindNearestSpawn then
-        local oData = NS.DB.GetObjectSpawnData(canonical)
+    if uiMapID and px and py and NS.DB and NS.DB.FindNearestSpawn then
+        local oData = (NS.DB.GetSpawnData and NS.DB.GetSpawnData(canonical)) or (NS.DB.GetObjectSpawnData and NS.DB.GetObjectSpawnData(canonical))
         if oData then
             local near = NS.DB.FindNearestSpawn(oData, uiMapID, px, py)
             if near and near.sameZone and near.dist and near.dist <= 3.5 then
@@ -1583,8 +1755,11 @@ end
 function NS.ScanNearbyUnits()
     if not MobSniperDB or not MobSniperDB.autoScan then return end
     if #MobSniperDB.watchList == 0 and not NS.IsPlayerFilterActive() then
-        if NS.currentNearbyMob ~= nil then
+        if NS.currentNearbyMob ~= nil or #NS.currentNearbyPlayers > 0 then
             NS.currentNearbyMob = nil
+            NS.currentNearbyIsPlayer = false
+            wipe(NS.currentNearbyPlayers)
+            NS.UpdateSecureButton()
             if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
         end
         return
@@ -1593,12 +1768,31 @@ function NS.ScanNearbyUnits()
     -- Check world tooltip for hovered ground objects / caches / herbs / ore veins
     NS.CheckWorldTooltipObject()
 
-    local foundName = CheckUnit("target")
-        or CheckUnit("mouseover")
-        or CheckUnit("focus")
-        or CheckUnit("targettarget")
-        or CheckUnit("focustarget")
-        or CheckUnit("softinteract")
+    local foundName, foundIsPlayer = nil, false
+    local nearbyPlayers = {}
+    local seenPlayer = {}
+    local function ScanToken(unitToken)
+        local n, isP, sName = CheckUnit(unitToken)
+        if not n then return end
+        if not foundName then
+            foundName = n
+            foundIsPlayer = isP and true or false
+        end
+        if isP then
+            local low = string.lower(n)
+            if not seenPlayer[low] then
+                seenPlayer[low] = true
+                nearbyPlayers[#nearbyPlayers + 1] = { name = n, shortName = sName }
+            end
+        end
+    end
+
+    ScanToken("target")
+    ScanToken("mouseover")
+    ScanToken("focus")
+    ScanToken("targettarget")
+    ScanToken("focustarget")
+    ScanToken("softinteract")
 
     local checkedPlates = {}
     if C_NamePlate and C_NamePlate.GetNamePlates then
@@ -1612,8 +1806,7 @@ function NS.ScanNearbyUnits()
                 local unitToken = SafeString(plate and (plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit)))
                 if unitToken and not checkedPlates[unitToken] then
                     checkedPlates[unitToken] = true
-                    local n = CheckUnit(unitToken)
-                    if n and not foundName then foundName = n end
+                    ScanToken(unitToken)
                 end
             end
         end
@@ -1621,25 +1814,34 @@ function NS.ScanNearbyUnits()
     for i = 1, 40 do
         local unit = "nameplate" .. i
         if not checkedPlates[unit] and SafeUnitExists(unit) then
-            local n = CheckUnit(unit)
-            if n and not foundName then foundName = n end
+            ScanToken(unit)
         end
     end
 
     if IsInRaid() then
         for i = 1, GetNumGroupMembers() do
-            local n = CheckUnit("raid" .. i .. "target")
-            if n and not foundName then foundName = n end
+            ScanToken("raid" .. i .. "target")
         end
     elseif IsInGroup() then
         for i = 1, 4 do
-            local n = CheckUnit("party" .. i .. "target")
-            if n and not foundName then foundName = n end
+            ScanToken("party" .. i .. "target")
         end
     end
 
-    if NS.currentNearbyMob ~= foundName then
+    local playersChanged = (#nearbyPlayers ~= #NS.currentNearbyPlayers)
+    if not playersChanged then
+        for i = 1, #nearbyPlayers do
+            if not NS.currentNearbyPlayers[i] or NS.currentNearbyPlayers[i].name ~= nearbyPlayers[i].name then
+                playersChanged = true
+                break
+            end
+        end
+    end
+
+    if NS.currentNearbyMob ~= foundName or NS.currentNearbyIsPlayer ~= foundIsPlayer or playersChanged then
         NS.currentNearbyMob = foundName
+        NS.currentNearbyIsPlayer = foundIsPlayer
+        NS.currentNearbyPlayers = nearbyPlayers
         NS.UpdateSecureButton()
     end
 end
@@ -1805,30 +2007,28 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if pendingClickRegUpdate then
             NS.UpdateButtonClickRegistration()
         end
-    elseif event == "PLAYER_TARGET_CHANGED" then
-        local n = CheckUnit("target")
+    elseif event == "PLAYER_TARGET_CHANGED" or event == "UPDATE_MOUSEOVER_UNIT" or event == "NAME_PLATE_UNIT_ADDED" or event == "PLAYER_SOFT_INTERACT_CHANGED" then
+        local unitToken = (event == "PLAYER_TARGET_CHANGED" and "target")
+            or (event == "UPDATE_MOUSEOVER_UNIT" and "mouseover")
+            or (event == "NAME_PLATE_UNIT_ADDED" and arg1)
+            or "softinteract"
+        local n, isP, sName = CheckUnit(unitToken)
         if n then
             NS.currentNearbyMob = n
+            NS.currentNearbyIsPlayer = isP and true or false
+            if isP then
+                local low = string.lower(n)
+                local exists = false
+                for _, p in ipairs(NS.currentNearbyPlayers) do
+                    if p.name and string.lower(p.name) == low then exists = true; break end
+                end
+                if not exists then
+                    table.insert(NS.currentNearbyPlayers, 1, { name = n, shortName = sName })
+                end
+            end
+            NS.UpdateSecureButton()
             if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
-        end
-    elseif event == "UPDATE_MOUSEOVER_UNIT" then
-        local n = CheckUnit("mouseover")
-        if n then
-            NS.currentNearbyMob = n
-            if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
-        end
-    elseif event == "NAME_PLATE_UNIT_ADDED" then
-        local n = CheckUnit(arg1)
-        if n then
-            NS.currentNearbyMob = n
-            if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
-        end
-    elseif event == "PLAYER_SOFT_INTERACT_CHANGED" then
-        local n = CheckUnit("softinteract")
-        if n then
-            NS.currentNearbyMob = n
-            if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
-        else
+        elseif event == "PLAYER_SOFT_INTERACT_CHANGED" then
             NS.CheckWorldTooltipObject()
         end
     elseif event == "ZONE_CHANGED_NEW_AREA" then

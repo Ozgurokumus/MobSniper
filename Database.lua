@@ -22,14 +22,22 @@ local itemLowerCache = {}      -- [itemID]  = lowerName
 local objectOwnerCache = {}    -- [objectID] = { mobName, ... }
 local mobSpawnCache = {}       -- [lowerMobName] = spawnData
 local objectSpawnCache = {}    -- [lowerObjName] = spawnData
+local questSpotByKey = {}      -- ["spot:qid:idx"] = spawnData
+local questSpotByLower = {}    -- [lowerLabel] = spawnData
 local zoneNPCsCache = nil      -- [zoneID] = { npcID, ... }
 local npcIndex = {
     pointers = "NPCPointers", query = "QueryNPCSingle", names = {}, lowerNames = {}, idsByName = {},
     primaryIDs = mobIDByName, spawns = mobSpawnCache,
 }
+-- Upstream QuestieDB_Forever misnamed or internal-DND GameObject name corrections.
+local OBJECT_NAME_OVERRIDES = {
+    [176206] = "Davil's Libram",              -- QuestieDB_Forever mistakenly names 176206 "Chair" (actual in-game tooltip is "Davil's Libram")
+    [148501] = "Corrupted Moonwell",          -- QuestieDB_Forever uses internal "(DND)" Spell Focus name
+    [180673] = "High Chief Winterfall Cave",  -- QuestieDB_Forever uses internal Spell Focus name
+}
 local objectIndex = {
     pointers = "ObjectPointers", query = "QueryObjectSingle", names = {}, lowerNames = {}, idsByName = {},
-    primaryIDs = objectIDByName, spawns = objectSpawnCache,
+    primaryIDs = objectIDByName, spawns = objectSpawnCache, nameOverrides = OBJECT_NAME_OVERRIDES,
 }
 
 local function GetTimeMs()
@@ -72,7 +80,7 @@ end
 local function GetEntityName(qdb, index, id)
     local name = index.names[id]
     if name ~= nil then return name, index.lowerNames[id] end
-    name = SafeQuery(qdb[index.query], id, "name")
+    name = (index.nameOverrides and index.nameOverrides[id]) or SafeQuery(qdb[index.query], id, "name")
     if type(name) ~= "string" or name == "" then
         index.names[id] = false
         return false
@@ -86,7 +94,25 @@ local function GetEntityName(qdb, index, id)
         index.idsByName[lower] = ids
     end
     ids[#ids + 1] = id
-    index.primaryIDs[lower] = index.primaryIDs[lower] or id
+    if index == npcIndex then
+        local curID = index.primaryIDs[lower]
+        if not curID then
+            index.primaryIDs[lower] = id
+        elseif id ~= curID then
+            -- Prefer Classic NPC IDs that have spawns/zoneID (and lower IDs) over unspawned SoD duplicates (200000+).
+            local curZone = SafeQuery(qdb.QueryNPCSingle, curID, "zoneID") or 0
+            local newZone = SafeQuery(qdb.QueryNPCSingle, id, "zoneID") or 0
+            local curSpawns = SafeQuery(qdb.QueryNPCSingle, curID, "spawns")
+            local newSpawns = SafeQuery(qdb.QueryNPCSingle, id, "spawns")
+            local curHasLoc = (type(curZone) == "number" and curZone > 0) or (type(curSpawns) == "table" and next(curSpawns) ~= nil)
+            local newHasLoc = (type(newZone) == "number" and newZone > 0) or (type(newSpawns) == "table" and next(newSpawns) ~= nil)
+            if (newHasLoc and not curHasLoc) or (newHasLoc == curHasLoc and id < curID) then
+                index.primaryIDs[lower] = id
+            end
+        end
+    else
+        index.primaryIDs[lower] = index.primaryIDs[lower] or id
+    end
     -- A new same-name entry can add spawn points to the combined preview.
     index.spawns[lower] = nil
     return name, lower
@@ -128,6 +154,20 @@ local ICON_MOB_RARE     = 137002 -- Gold Star (Rare)
 local ICON_MOB_BOSS     = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8" -- Skull (Boss)
 local ICON_MOB_CUSTOM   = 132222 -- Sniper Target
 local ICON_OBJECT       = 132594 -- Chest / Ground Object / Cache
+local ICON_LOCATION     = 134269 -- Map / Quest Location
+
+function DB.GetObjectIcon()
+    return ICON_OBJECT
+end
+
+function DB.GetLocationIcon()
+    return ICON_LOCATION
+end
+
+function DB.IsKnownSpotName(name)
+    if type(name) ~= "string" or name == "" then return false end
+    return questSpotByLower[string.lower(name)] ~= nil
+end
 
 function DB.GetItemIcon(itemID)
     if not itemID then return ICON_ITEM_DEFAULT end
@@ -218,7 +258,7 @@ function DB.GetMobNPCID(mobName)
     end
     if MobSniperDB and type(MobSniperDB.npcIDs) == "table" then
         local savedID = MobSniperDB.npcIDs[lower]
-        if type(savedID) == "number" and savedID > 0 then
+        if type(savedID) == "number" and savedID > 0 and (savedID < 200000 or not DB.HasQuestie()) then
             mobIDByName[lower] = savedID
             return savedID
         end
@@ -299,10 +339,12 @@ function DB.GetDungeonArea(areaID)
     local record = dungeons and dungeons[id]
     return {
         areaID = id,
+        sourceAreaID = areaID,
         name = name or DB.GetZoneName(DB.AreaIdToUiMapId(id), id),
         journalName = record and record[1],
         entrances = SafeQuery(zoneDB.GetDungeonLocation, zoneDB, areaID),
         uiMapID = DB.AreaIdToUiMapId(id),
+        sourceUiMapID = DB.AreaIdToUiMapId(areaID),
     }
 end
 
@@ -366,6 +408,23 @@ local function CollectEntityIDs(index, lower, primaryID, exact)
     return ids
 end
 
+-- Upstream QuestieDB area corrections for bosses/units with missing or wrong instance IDs.
+local NPC_AREA_OVERRIDES = {
+    [15114] = 1977, -- Gahz'ranka: Zul'Gurub (QuestieDB mistakenly lists Zul'Farrak 1176)
+    [14988] = 1977, -- Ohgan: Zul'Gurub
+    [15082] = 1977, -- Gri'lek: Zul'Gurub (Edge of Madness)
+    [15083] = 1977, -- Hazza'rah: Zul'Gurub (Edge of Madness)
+    [15084] = 1977, -- Renataki: Zul'Gurub (Edge of Madness)
+    [15085] = 1977, -- Wushoolay: Zul'Gurub (Edge of Madness)
+    [12018] = 2717, -- Majordomo Executus: Molten Core
+    [15989] = 3456, -- Sapphiron: Naxxramas
+    [15589] = 3428, -- Eye of C'Thun: Temple of Ahn'Qiraj
+    [13378] = 2597, -- Frostwolf Shredder Unit: Alterac Valley
+    [13416] = 2597, -- Stormpike Shredder Unit: Alterac Valley
+    [13256] = 2597, -- Lokholar the Ice Lord: Alterac Valley
+    [13419] = 2597, -- Ivus the Forest Lord: Alterac Valley
+}
+
 function DB.GetMobSpawnData(mobName, npcID, exact)
     if type(mobName) ~= "string" or mobName == "" then return nil end
     if type(npcID) ~= "number" or npcID <= 0 then npcID = nil end
@@ -390,37 +449,46 @@ function DB.GetMobSpawnData(mobName, npcID, exact)
     local totalSpawns = 0
     local bestID = npcIDs[1]
     local bestRank = -1
+    local bestHasLoc = false
+    local fallbackZones = {}
+
+    local function GetOrAddZone(areaID, zoneOnly)
+        local uiMapID = DB.AreaIdToUiMapId(areaID) or 0
+        local zKey = (uiMapID > 0) and ("m:" .. uiMapID) or ("a:" .. areaID)
+        local zEntry = byUiMap[zKey]
+        if not zEntry then
+            zEntry = {
+                areaID = areaID,
+                uiMapID = uiMapID,
+                zoneName = DB.GetZoneName(uiMapID, areaID),
+                spawns = {},
+                waypoints = {},
+                zoneOnly = zoneOnly or nil,
+                _seenPt = {},
+            }
+            byUiMap[zKey] = zEntry
+            zoneList[#zoneList + 1] = zEntry
+        end
+        return zEntry
+    end
 
     for _, id in ipairs(npcIDs) do
         local r = SafeQuery(qdb.QueryNPCSingle, id, "rank") or 0
-        if r > bestRank then
+        local overrideArea = NPC_AREA_OVERRIDES[id]
+        local spawns = overrideArea and { [overrideArea] = {} } or SafeQuery(qdb.QueryNPCSingle, id, "spawns")
+        local hasExplicit = type(spawns) == "table" and next(spawns) ~= nil
+        local zCheck = SafeQuery(qdb.QueryNPCSingle, id, "zoneID")
+        local hasLoc = hasExplicit or (type(zCheck) == "number" and zCheck > 0)
+        if (hasLoc and not bestHasLoc)
+            or (hasLoc == bestHasLoc and (r > bestRank or (r == bestRank and id < bestID))) then
+            bestHasLoc = hasLoc
             bestRank = r
             bestID = id
         end
-
-        local spawns = SafeQuery(qdb.QueryNPCSingle, id, "spawns")
-        if type(spawns) ~= "table" or not next(spawns) then
-            local areaID = SafeQuery(qdb.QueryNPCSingle, id, "zoneID")
-            if DB.GetDungeonArea(areaID) then spawns = { [areaID] = {} } end
-        end
-        if type(spawns) == "table" then
+        if hasExplicit then
             for areaID, pts in pairs(spawns) do
                 if type(areaID) == "number" and areaID > 0 and type(pts) == "table" then
-                    local uiMapID = DB.AreaIdToUiMapId(areaID) or 0
-                    local zKey = (uiMapID > 0) and ("m:" .. uiMapID) or ("a:" .. areaID)
-                    local zEntry = byUiMap[zKey]
-                    if not zEntry then
-                        zEntry = {
-                            areaID = areaID,
-                            uiMapID = uiMapID,
-                            zoneName = DB.GetZoneName(uiMapID, areaID),
-                            spawns = {},
-                            waypoints = {},
-                            _seenPt = {},
-                        }
-                        byUiMap[zKey] = zEntry
-                        zoneList[#zoneList + 1] = zEntry
-                    end
+                    local zEntry = GetOrAddZone(areaID, false)
                     for _, pt in ipairs(pts) do
                         local x = type(pt) == "table" and pt[1]
                         local y = type(pt) == "table" and pt[2]
@@ -437,25 +505,12 @@ function DB.GetMobSpawnData(mobName, npcID, exact)
             end
         end
 
-        local waypoints = SafeQuery(qdb.QueryNPCSingle, id, "waypoints")
-        if type(waypoints) == "table" then
+        local waypoints = not overrideArea and SafeQuery(qdb.QueryNPCSingle, id, "waypoints") or nil
+        if type(waypoints) == "table" and next(waypoints) ~= nil then
+            hasExplicit = true
             for areaID, routes in pairs(waypoints) do
                 if type(areaID) == "number" and areaID > 0 and type(routes) == "table" then
-                    local uiMapID = DB.AreaIdToUiMapId(areaID) or 0
-                    local zKey = (uiMapID > 0) and ("m:" .. uiMapID) or ("a:" .. areaID)
-                    local zEntry = byUiMap[zKey]
-                    if not zEntry then
-                        zEntry = {
-                            areaID = areaID,
-                            uiMapID = uiMapID,
-                            zoneName = DB.GetZoneName(uiMapID, areaID),
-                            spawns = {},
-                            waypoints = {},
-                            _seenPt = {},
-                        }
-                        byUiMap[zKey] = zEntry
-                        zoneList[#zoneList + 1] = zEntry
-                    end
+                    local zEntry = GetOrAddZone(areaID, false)
                     for _, route in ipairs(routes) do
                         if type(route) == "table" and #route >= 2 then
                             local cleanRoute = {}
@@ -472,6 +527,23 @@ function DB.GetMobSpawnData(mobName, npcID, exact)
                         end
                     end
                 end
+            end
+        end
+
+        if not hasExplicit then
+            local areaID = SafeQuery(qdb.QueryNPCSingle, id, "zoneID")
+            if type(areaID) == "number" and areaID > 0 then
+                fallbackZones[#fallbackZones + 1] = areaID
+            end
+        end
+    end
+
+    -- Only fall back to zoneID-only records when no matching NPC had explicit spawns/waypoints.
+    -- Prevents unspawned SoD duplicate NPCs (e.g. Karazhan Crypts Diseased Ghoul 238206) from polluting real mobs.
+    if #zoneList == 0 then
+        for _, areaID in ipairs(fallbackZones) do
+            if DB.GetDungeonArea(areaID) or (DB.AreaIdToUiMapId(areaID) or 0) > 0 then
+                GetOrAddZone(areaID, true)
             end
         end
     end
@@ -516,10 +588,129 @@ function DB.GetMobSpawnData(mobName, npcID, exact)
     return data
 end
 
+local function RegisterQuestSpot(label, spotKey, questID, spawnList)
+    if type(label) ~= "string" or label == "" or type(spotKey) ~= "string" or type(spawnList) ~= "table" then
+        return nil
+    end
+    local existing = questSpotByKey[spotKey]
+    if existing then
+        questSpotByLower[string.lower(label)] = existing
+        return existing
+    end
+
+    local byUiMap = {}
+    local zoneList = {}
+    local totalSpawns = 0
+    for areaID, pts in pairs(spawnList) do
+        local numArea = tonumber(areaID)
+        if type(numArea) == "number" and numArea > 0 and type(pts) == "table" then
+            local uiMapID = DB.AreaIdToUiMapId(numArea) or 0
+            local zKey = (uiMapID > 0) and ("m:" .. uiMapID) or ("a:" .. numArea)
+            local zEntry = byUiMap[zKey]
+            if not zEntry then
+                zEntry = {
+                    areaID = numArea,
+                    uiMapID = uiMapID,
+                    zoneName = DB.GetZoneName(uiMapID, numArea),
+                    spawns = {},
+                    waypoints = {},
+                    _seenPt = {},
+                }
+                byUiMap[zKey] = zEntry
+                zoneList[#zoneList + 1] = zEntry
+            end
+            for _, pt in ipairs(pts) do
+                local x = type(pt) == "table" and pt[1]
+                local y = type(pt) == "table" and pt[2]
+                if type(x) == "number" and type(y) == "number" and x >= 0 and y >= 0 and x <= 100 and y <= 100 then
+                    local pk = string.format("%.2f:%.2f", x, y)
+                    if not zEntry._seenPt[pk] then
+                        zEntry._seenPt[pk] = true
+                        zEntry.spawns[#zEntry.spawns + 1] = { x, y }
+                        totalSpawns = totalSpawns + 1
+                    end
+                end
+            end
+        end
+    end
+
+    if totalSpawns == 0 then return nil end
+
+    for _, zEntry in ipairs(zoneList) do
+        zEntry._seenPt = nil
+        zEntry.hasCoords = (#zEntry.spawns > 0)
+        if #zEntry.spawns > 0 then
+            local sx, sy = 0, 0
+            for _, pt in ipairs(zEntry.spawns) do
+                sx = sx + pt[1]
+                sy = sy + pt[2]
+            end
+            zEntry.centerX = sx / #zEntry.spawns
+            zEntry.centerY = sy / #zEntry.spawns
+        end
+    end
+
+    table.sort(zoneList, function(a, b)
+        if a.hasCoords ~= b.hasCoords then return a.hasCoords end
+        if #a.spawns ~= #b.spawns then return #a.spawns > #b.spawns end
+        return (a.zoneName or "") < (b.zoneName or "")
+    end)
+
+    local data = {
+        mobName = label,
+        npcID = nil,
+        objectID = nil,
+        isObject = false,
+        isSpot = true,
+        spotKey = spotKey,
+        questID = questID,
+        rank = 0,
+        totalSpawns = totalSpawns,
+        zones = zoneList,
+    }
+    questSpotByKey[spotKey] = data
+    questSpotByLower[string.lower(label)] = data
+    return data
+end
+
+function DB.GetSpotSpawnData(spotKeyOrName)
+    if type(spotKeyOrName) ~= "string" or spotKeyOrName == "" then return nil end
+    local found = questSpotByKey[spotKeyOrName]
+    if found then return found end
+    local qidStr = spotKeyOrName:match("^spot:(%d+):")
+    if qidStr then
+        local qid = tonumber(qidStr)
+        if qid and qid > 0 and DB.GetMobsForQuestID then
+            DB.GetMobsForQuestID(qid, false)
+            found = questSpotByKey[spotKeyOrName]
+            if found then return found end
+        end
+    end
+    return questSpotByLower[string.lower(spotKeyOrName)]
+end
+
 function DB.GetObjectSpawnData(objName, objectID, exact)
     if type(objName) ~= "string" or objName == "" then return nil end
     local lower = string.lower(objName)
-    local cacheKey = exact and objectID or lower
+    local idList = nil
+    local cacheKey = lower
+    if type(objectID) == "table" then
+        local seenID = {}
+        idList = {}
+        for _, oid in ipairs(objectID) do
+            if type(oid) == "number" and oid > 0 and not seenID[oid] then
+                seenID[oid] = true
+                idList[#idList + 1] = oid
+            end
+        end
+        if exact and #idList > 0 then
+            table.sort(idList)
+            cacheKey = "ids:" .. table.concat(idList, ",")
+        end
+    elseif exact and type(objectID) == "number" and objectID > 0 then
+        cacheKey = objectID
+    end
+
     local cached = objectSpawnCache[cacheKey]
     if cached ~= nil then
         return cached or nil
@@ -528,9 +719,28 @@ function DB.GetObjectSpawnData(objName, objectID, exact)
     local qdb = GetQuestieDB()
     if not qdb or not qdb.QueryObjectSingle then return nil end
 
-    local resolvedID = type(objectID) == "number" and objectID > 0 and objectID or DB.GetObjectIDByName(objName)
-    if resolvedID then objectIDByName[lower] = objectIDByName[lower] or resolvedID end
-    local ids = CollectEntityIDs(objectIndex, lower, resolvedID, exact)
+    local ids
+    if idList and #idList > 0 then
+        ids = {}
+        local seenID = {}
+        for _, oid in ipairs(idList) do
+            ids[#ids + 1] = oid
+            seenID[oid] = true
+        end
+        objectIDByName[lower] = objectIDByName[lower] or ids[1]
+        if not exact then
+            for _, oid in ipairs(objectIndex.idsByName[lower] or {}) do
+                if not seenID[oid] then
+                    seenID[oid] = true
+                    ids[#ids + 1] = oid
+                end
+            end
+        end
+    else
+        local resolvedID = type(objectID) == "number" and objectID > 0 and objectID or DB.GetObjectIDByName(objName)
+        if resolvedID then objectIDByName[lower] = objectIDByName[lower] or resolvedID end
+        ids = CollectEntityIDs(objectIndex, lower, resolvedID, exact)
+    end
     if #ids == 0 then
         return nil
     end
@@ -538,31 +748,34 @@ function DB.GetObjectSpawnData(objName, objectID, exact)
     local byUiMap = {}
     local zoneList = {}
     local totalSpawns = 0
+    local fallbackZones = {}
+
+    local function GetOrAddObjZone(areaID, zoneOnly)
+        local uiMapID = DB.AreaIdToUiMapId(areaID) or 0
+        local zKey = (uiMapID > 0) and ("m:" .. uiMapID) or ("a:" .. areaID)
+        local zEntry = byUiMap[zKey]
+        if not zEntry then
+            zEntry = {
+                areaID = areaID,
+                uiMapID = uiMapID,
+                zoneName = DB.GetZoneName(uiMapID, areaID),
+                spawns = {},
+                waypoints = {},
+                zoneOnly = zoneOnly or nil,
+                _seenPt = {},
+            }
+            byUiMap[zKey] = zEntry
+            zoneList[#zoneList + 1] = zEntry
+        end
+        return zEntry
+    end
 
     for _, id in ipairs(ids) do
         local spawns = SafeQuery(qdb.QueryObjectSingle, id, "spawns")
-        if type(spawns) ~= "table" or not next(spawns) then
-            local areaID = SafeQuery(qdb.QueryObjectSingle, id, "zoneID")
-            if DB.GetDungeonArea(areaID) then spawns = { [areaID] = {} } end
-        end
-        if type(spawns) == "table" then
+        if type(spawns) == "table" and next(spawns) ~= nil then
             for areaID, pts in pairs(spawns) do
                 if type(areaID) == "number" and areaID > 0 and type(pts) == "table" then
-                    local uiMapID = DB.AreaIdToUiMapId(areaID) or 0
-                    local zKey = (uiMapID > 0) and ("m:" .. uiMapID) or ("a:" .. areaID)
-                    local zEntry = byUiMap[zKey]
-                    if not zEntry then
-                        zEntry = {
-                            areaID = areaID,
-                            uiMapID = uiMapID,
-                            zoneName = DB.GetZoneName(uiMapID, areaID),
-                            spawns = {},
-                            waypoints = {},
-                            _seenPt = {},
-                        }
-                        byUiMap[zKey] = zEntry
-                        zoneList[#zoneList + 1] = zEntry
-                    end
+                    local zEntry = GetOrAddObjZone(areaID, false)
                     for _, pt in ipairs(pts) do
                         local x = type(pt) == "table" and pt[1]
                         local y = type(pt) == "table" and pt[2]
@@ -576,6 +789,19 @@ function DB.GetObjectSpawnData(objName, objectID, exact)
                         end
                     end
                 end
+            end
+        else
+            local areaID = SafeQuery(qdb.QueryObjectSingle, id, "zoneID")
+            if type(areaID) == "number" and areaID > 0 then
+                fallbackZones[#fallbackZones + 1] = areaID
+            end
+        end
+    end
+
+    if #zoneList == 0 then
+        for _, areaID in ipairs(fallbackZones) do
+            if DB.GetDungeonArea(areaID) or (DB.AreaIdToUiMapId(areaID) or 0) > 0 then
+                GetOrAddObjZone(areaID, true)
             end
         end
     end
@@ -613,10 +839,25 @@ function DB.GetObjectSpawnData(objName, objectID, exact)
     return data
 end
 
--- Unified spawn lookup: resolves NPC spawns first, falling back to Ground Object spawns
+-- Unified spawn lookup: resolves explicit spots/objects, watched quest-scoped targets, then NPC -> Object -> Spot
 function DB.GetSpawnData(name, npcID, objectID, exact)
     if type(name) ~= "string" or name == "" then return nil end
-    if objectID and objectID > 0 then
+    if type(objectID) == "string" and string.sub(objectID, 1, 5) == "spot:" then
+        return DB.GetSpotSpawnData(objectID)
+    end
+    if not npcID and not objectID and not exact and NS.GetWatchedTargetMeta then
+        local meta = NS.GetWatchedTargetMeta(name)
+        if meta then
+            if meta.spotKey then
+                local sd = DB.GetSpotSpawnData(meta.spotKey)
+                if sd then return sd end
+            elseif meta.exactObject and (meta.objectIDs or meta.objectID) then
+                local od = DB.GetObjectSpawnData(name, meta.objectIDs or meta.objectID, true)
+                if od and #od.zones > 0 then return od end
+            end
+        end
+    end
+    if (type(objectID) == "number" and objectID > 0) or (type(objectID) == "table" and #objectID > 0) then
         return DB.GetObjectSpawnData(name, objectID, exact)
     end
     if exact and npcID then return DB.GetMobSpawnData(name, npcID, true) end
@@ -632,6 +873,10 @@ function DB.GetSpawnData(name, npcID, objectID, exact)
     local od = DB.GetObjectSpawnData(name)
     if od and #od.zones > 0 then
         return od
+    end
+    local sd = DB.GetSpotSpawnData(name)
+    if sd and #sd.zones > 0 then
+        return sd
     end
     return md or od
 end
@@ -761,35 +1006,95 @@ local function RecordNPCName(qdb, npcID, list, seen)
     end
 end
 
+local GENERIC_WORLD_CHEST_NAMES = {
+    ["battered chest"] = true, ["solid chest"] = true, ["large battered chest"] = true,
+    ["large solid chest"] = true, ["large iron bound chest"] = true, ["large mithril bound chest"] = true,
+    ["iron bound chest"] = true, ["mithril bound chest"] = true, ["dented chest"] = true,
+    ["alliance chest"] = true, ["horde chest"] = true, ["armor crate"] = true,
+    ["hidden strongbox"] = true, ["waterlogged chest"] = true, ["tattered chest"] = true,
+    ["primitive chest"] = true, ["worn chest"] = true, ["mossy footlocker"] = true,
+    ["battered footlocker"] = true, ["dented footlocker"] = true, ["scarlet footlocker"] = true,
+    ["waterlogged footlocker"] = true, ["blasting supplies"] = true,
+}
+
+local GENERIC_CONTAINER_PATTERNS = {
+    "lockbox", "junkbox", "locked chest", "trunk", "heavy crate",
+    "of spoils", "hoard of the black dragonflight",
+    "oozing bag", "slimy bag", "scum covered bag",
+    "picnic basket", "wrapped package", "rocket boots",
+    "box of supplies", "cenarion circle cache",
+}
+
+local function IsGenericContainerName(lowerName)
+    if type(lowerName) ~= "string" or lowerName == "" then return false end
+    for _, pat in ipairs(GENERIC_CONTAINER_PATTERNS) do
+        if string.find(lowerName, pat, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local function CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, depth, outObjects, seenObjects, npcSources)
     if not itemID or visitedItems[itemID] or depth > 4 then return end
     visitedItems[itemID] = true
 
+    local hasDirectNPC = false
     local npcDrops = SafeQuery(qdb.QueryItemSingle, itemID, "npcDrops")
-    if type(npcDrops) == "table" then
+    if type(npcDrops) == "table" and #npcDrops > 0 then
         for _, npcID in ipairs(npcDrops) do
             local name = RecordNPCName(qdb, npcID, mobs, seen)
-            if npcSources and name then npcSources[npcID] = name end
+            if name then
+                hasDirectNPC = true
+                if npcSources then npcSources[npcID] = name end
+            end
         end
     end
 
-    if outObjects then
+    local vendors = SafeQuery(qdb.QueryItemSingle, itemID, "vendors")
+    local vendorCount = (type(vendors) == "table") and #vendors or 0
+    local hasDirectVendor = vendorCount > 0
+
+    local hasDirectObj = false
+    if outObjects and not (hasDirectNPC and hasDirectVendor) and vendorCount < 20 then
         local objectDrops = SafeQuery(qdb.QueryItemSingle, itemID, "objectDrops")
         if type(objectDrops) == "table" then
             for _, objID in ipairs(objectDrops) do
                 if objID and not seenObjects[objID] then
-                    seenObjects[objID] = true
-                    outObjects[#outObjects + 1] = objID
+                    local oName, oLower = GetEntityName(qdb, objectIndex, objID)
+                    if oName and oLower and not GENERIC_WORLD_CHEST_NAMES[oLower] then
+                        seenObjects[objID] = true
+                        outObjects[#outObjects + 1] = objID
+                        hasDirectObj = true
+                    end
                 end
             end
         end
     end
 
-    -- Container items (clams, bags, lockboxes, etc.) that can contain this item
-    local itemDrops = SafeQuery(qdb.QueryItemSingle, itemID, "itemDrops")
-    if type(itemDrops) == "table" then
-        for _, containerItemID in ipairs(itemDrops) do
-            CollectItemNPCs(qdb, containerItemID, mobs, seen, visitedItems, depth + 1, outObjects, seenObjects, npcSources)
+    -- Container items (clams, satchels, necklaces): only recurse when item has no direct mob/object/vendor source,
+    -- and never traverse generic world treasure/pickpocket containers (lockboxes, junkboxes, spoils, trunks, crates).
+    if not hasDirectNPC and not hasDirectObj and not hasDirectVendor then
+        local itemDrops = SafeQuery(qdb.QueryItemSingle, itemID, "itemDrops")
+        if type(itemDrops) == "table" then
+            for _, containerItemID in ipairs(itemDrops) do
+                local cName = itemNameCache[containerItemID]
+                if cName == nil then
+                    local raw = SafeQuery(qdb.QueryItemSingle, containerItemID, "name")
+                    if type(raw) == "string" then
+                        cName = raw
+                        itemNameCache[containerItemID] = raw
+                        itemLowerCache[containerItemID] = string.lower(raw)
+                    else
+                        itemNameCache[containerItemID] = false
+                        cName = false
+                    end
+                end
+                local cLower = cName and (itemLowerCache[containerItemID] or string.lower(cName)) or nil
+                if not IsGenericContainerName(cLower) then
+                    CollectItemNPCs(qdb, containerItemID, mobs, seen, visitedItems, depth + 1, outObjects, seenObjects, npcSources)
+                end
+            end
         end
     end
 end
@@ -844,10 +1149,16 @@ local function IsWordMatchInText(haystackLower, needleLower)
     end
 end
 
+local GENERIC_OWNER_WORDS = {
+    ["fallen"] = true, ["captain"] = true, ["witch doctor"] = true, ["smuggler"] = true,
+    ["raider"] = true, ["apothecary"] = true, ["scarlet"] = true, ["defias"] = true,
+    ["kurzen"] = true, ["kolkar"] = true, ["syndicate"] = true, ["shadow"] = true,
+}
+
 local function AddOwnerCandidate(raw, out, seen)
     if type(raw) ~= "string" then return end
     local owner = raw:gsub("^the%s+", ""):gsub("[%.,!%?:;]+$", ""):match("^%s*(.-)%s*$")
-    if #owner >= 3 and not seen[owner] then
+    if #owner >= 3 and not GENERIC_OWNER_WORDS[owner] and not seen[owner] then
         seen[owner] = true
         out[#out + 1] = owner
     end
@@ -920,7 +1231,7 @@ end
 local function ResolveObjectOwnerMobs(qdb, objectID, contextText, mobs, seen, fallbackZoneID)
     if not qdb or not objectID then return end
 
-    local objName = qdb.QueryObjectSingle and SafeQuery(qdb.QueryObjectSingle, objectID, "name")
+    local objName = qdb.QueryObjectSingle and (GetEntityName(qdb, objectIndex, objectID) or nil)
     local owners, ownerSeen = {}, {}
     ExtractPossessiveOwners(objName, owners, ownerSeen)
     ExtractPossessiveOwners(contextText, owners, ownerSeen)
@@ -995,8 +1306,45 @@ local function ResolveObjectOwnerMobs(qdb, objectID, contextText, mobs, seen, fa
         end
     end
 
-    -- Method A: Possessive / "of <Name>" owner match (e.g. "Araj's Phylactery" -> "Araj the Summoner")
+    -- Possessive / "of <Name>" owner match for genuine boss-spawned objects (e.g. "Araj's Phylactery" -> "Araj the Summoner").
+    -- Deliberately strict so pure gathering/ground-object quests (chests, books, herbs, shrines) fall through to Ground Object Radar
+    -- instead of being hijacked by random nearby patrol/trash mobs or friendly quest-givers.
     if #owners > 0 then
+        local function IsUniqueBossOwner(npcID)
+            local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
+            if friendly and friendly ~= "" then return false end
+            local npcSpawns = SafeQuery(qdb.QueryNPCSingle, npcID, "spawns")
+            local npcValidCount = 0
+            local minDistSq = nil
+            if type(npcSpawns) == "table" then
+                for zID, npts in pairs(npcSpawns) do
+                    if type(npts) == "table" then
+                        local objPts = validCoordsByZone[zID]
+                        for _, npt in ipairs(npts) do
+                            local nx, ny = type(npt) == "table" and npt[1], type(npt) == "table" and npt[2]
+                            if type(nx) == "number" and type(ny) == "number" and nx >= 0 and ny >= 0 then
+                                npcValidCount = npcValidCount + 1
+                                if npcValidCount > 3 then return false end
+                                if objPts then
+                                    for _, opt in ipairs(objPts) do
+                                        local dx, dy = nx - opt[1], ny - opt[2]
+                                        local dSq = dx * dx + dy * dy
+                                        if not minDistSq or dSq < minDistSq then minDistSq = dSq end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            -- When both object and NPC have outdoor coordinates, require tight co-location (<= 0.5 map units)
+            if totalValidCoords > 0 and npcValidCount > 0 and (not minDistSq or minDistSq > 0.25) then
+                return false
+            end
+            return true
+        end
+
+        local ownerMatches, ownerMatchSeen = {}, {}
         if #candidateNPCs > 0 then
             for _, npcID in ipairs(candidateNPCs) do
                 local lowerName = GetCachedNPCLower(qdb, npcID)
@@ -1008,11 +1356,8 @@ local function ResolveObjectOwnerMobs(qdb, objectID, contextText, mobs, seen, fa
                             break
                         end
                     end
-                    if matched then
-                        local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
-                        if IsHostileOrNeutralToPlayer(friendly) then
-                            RecordNPCName(qdb, npcID, found, foundSeen)
-                        end
+                    if matched and IsUniqueBossOwner(npcID) then
+                        RecordNPCName(qdb, npcID, ownerMatches, ownerMatchSeen)
                     end
                 end
             end
@@ -1031,10 +1376,9 @@ local function ResolveObjectOwnerMobs(qdb, objectID, contextText, mobs, seen, fa
                         end
                     end
                     if matched then
-                        local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
                         local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank") or 0
-                        if IsHostileOrNeutralToPlayer(friendly) and rank >= 1 then
-                            RecordNPCName(qdb, npcID, found, foundSeen)
+                        if rank >= 1 and IsUniqueBossOwner(npcID) then
+                            RecordNPCName(qdb, npcID, ownerMatches, ownerMatchSeen)
                         end
                     end
                 end
@@ -1044,59 +1388,12 @@ local function ResolveObjectOwnerMobs(qdb, objectID, contextText, mobs, seen, fa
                 end
             end
         end
-    end
 
-    -- Method B: Exact / co-located spawn coordinate match for boss-spawned or mob-guarded objects
-    -- (Handles objects whose name does NOT contain the boss's name, e.g. summoned chests/coffers/shrines)
-    -- Restricted to focused objects (<= 5 spawn points) with valid world coords so scattered crates/herbs never match.
-    if #found == 0 and totalValidCoords > 0 and totalValidCoords <= 5 and #candidateNPCs > 0 then
-        local exactMatches, exactSeen = {}, {}
-        local eliteNearMatches, eliteNearSeen = {}, {}
-
-        for _, npcID in ipairs(candidateNPCs) do
-            local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
-            if IsHostileOrNeutralToPlayer(friendly) then
-                local npcSpawns = SafeQuery(qdb.QueryNPCSingle, npcID, "spawns")
-                if type(npcSpawns) == "table" then
-                    local minDistSq = nil
-                    for zID, objPts in pairs(validCoordsByZone) do
-                        local npcPts = npcSpawns[zID]
-                        if type(npcPts) == "table" then
-                            for _, npt in ipairs(npcPts) do
-                                local nx, ny = type(npt) == "table" and npt[1], type(npt) == "table" and npt[2]
-                                if type(nx) == "number" and type(ny) == "number" and nx >= 0 and ny >= 0 then
-                                    for _, opt in ipairs(objPts) do
-                                        local dx = nx - opt[1]
-                                        local dy = ny - opt[2]
-                                        local dSq = dx * dx + dy * dy
-                                        if not minDistSq or dSq < minDistSq then
-                                            minDistSq = dSq
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-
-                    if minDistSq then
-                        if minDistSq <= 0.04 then
-                            -- Exact same spawn coordinate (<= 0.2 map units)
-                            RecordNPCName(qdb, npcID, exactMatches, exactSeen)
-                        elseif minDistSq <= 1.0 then
-                            -- Co-located Elite / Rare / Boss (<= 1.0 map unit)
-                            local rank = SafeQuery(qdb.QueryNPCSingle, npcID, "rank") or 0
-                            if rank >= 1 then
-                                RecordNPCName(qdb, npcID, eliteNearMatches, eliteNearSeen)
-                            end
-                        end
-                    end
-                end
+        -- Only accept focused unique boss owners (<= 2 matches); wider matches indicate a mob family/title, not a boss-spawned object.
+        if #ownerMatches > 0 and #ownerMatches <= 2 then
+            for _, m in ipairs(ownerMatches) do
+                AddUnique(found, foundSeen, m)
             end
-        end
-
-        local chosen = (#exactMatches > 0) and exactMatches or eliteNearMatches
-        for _, m in ipairs(chosen) do
-            AddUnique(found, foundSeen, m)
         end
     end
 
@@ -1108,21 +1405,42 @@ end
 
 function DB.GetMobsForItemID(itemID, fallbackZoneID, includeSources)
     local qdb = GetQuestieDB()
-    if not qdb or not itemID then return {}, false, {} end
+    if not qdb or not itemID then return {}, false, {}, {} end
 
     local mobs, seen, visitedItems = {}, {}, {}
     local candidateObjects, seenObjects = {}, {}
-    local npcSources = includeSources and {} or nil
+    local npcSources = {}
     CollectItemNPCs(qdb, itemID, mobs, seen, visitedItems, 0, candidateObjects, seenObjects, npcSources)
 
     -- Boss-spawned / mob-guarded object drops (including containers inside objects)
+    local ownedObjects = {}
     if #mobs == 0 and #candidateObjects > 0 then
         local itemName = itemNameCache[itemID]
         if itemName == nil then
             itemName = SafeQuery(qdb.QueryItemSingle, itemID, "name")
         end
         for _, objectID in ipairs(candidateObjects) do
-            ResolveObjectOwnerMobs(qdb, objectID, itemName, mobs, seen, fallbackZoneID)
+            local ownerMobs, ownerSeen = {}, {}
+            ResolveObjectOwnerMobs(qdb, objectID, itemName, ownerMobs, ownerSeen, fallbackZoneID)
+            if #ownerMobs > 0 then
+                ownedObjects[objectID] = true
+                for _, m in ipairs(ownerMobs) do
+                    AddUnique(mobs, seen, m)
+                end
+            end
+        end
+    end
+
+    if #mobs == 0 then
+        local journal = _G.ForeverDungeonJournal_NS
+        local drop = SafeQuery(journal and journal.BossDropSource, itemID)
+        if type(drop) == "table" then AddUnique(mobs, seen, drop.bossName) end
+    end
+
+    local nonOwnedObjects = {}
+    for _, id in ipairs(candidateObjects) do
+        if not ownedObjects[id] then
+            nonOwnedObjects[#nonOwnedObjects + 1] = id
         end
     end
 
@@ -1132,23 +1450,18 @@ function DB.GetMobsForItemID(itemID, fallbackZoneID, includeSources)
             local name = GetEntityName(qdb, objectIndex, id)
             if name then
                 AddUnique(mobs, seen, name)
-                sources[#sources + 1] = { name = name, objectID = id }
+                sources[#sources + 1] = { name = name, objectID = id, isObject = true }
             end
-        end
-        if #mobs == 0 then
-            local journal = _G.ForeverDungeonJournal_NS
-            local drop = SafeQuery(journal and journal.BossDropSource, itemID)
-            if type(drop) == "table" then AddUnique(mobs, seen, drop.bossName) end
         end
     end
 
     local isVendorOnly = false
-    if #mobs == 0 then
+    if #mobs == 0 and (includeSources or #nonOwnedObjects == 0) then
         local vendors = SafeQuery(qdb.QueryItemSingle, itemID, "vendors")
         if type(vendors) == "table" then
             for _, npcID in ipairs(vendors) do
                 local name = RecordNPCName(qdb, npcID, mobs, seen)
-                if npcSources and name then npcSources[npcID] = name end
+                if name then npcSources[npcID] = name end
             end
             if #mobs > 0 then
                 isVendorOnly = true
@@ -1156,7 +1469,7 @@ function DB.GetMobsForItemID(itemID, fallbackZoneID, includeSources)
         end
     end
 
-    if npcSources then
+    if includeSources then
         local covered = {}
         for id, name in pairs(npcSources) do
             covered[name] = true
@@ -1166,9 +1479,12 @@ function DB.GetMobsForItemID(itemID, fallbackZoneID, includeSources)
         for _, name in ipairs(mobs) do
             if not covered[name] then sources[#sources + 1] = { name = name } end
         end
+        table.sort(mobs)
+        return mobs, isVendorOnly, sources
     end
+
     table.sort(mobs)
-    return mobs, isVendorOnly, sources
+    return mobs, isVendorOnly, npcSources, nonOwnedObjects
 end
 
 local function ExtractObjectiveSubject(desc)
@@ -1237,6 +1553,27 @@ local function GetActiveObjectivesForQuestID(questID)
     return nil
 end
 
+local OBJECTIVE_ACTION_VERBS = {
+    "slain", "killed", "destroyed", "burned", "collected", "gathered",
+    "explored", "activated", "opened", "cleansed", "lit", "extinguished",
+    "inspected", "investigated", "discovered", "rescued", "freed",
+    "unlocked", "planted", "placed", "examined", "searched", "found",
+    "read", "taken", "stolen", "used", "ignited", "sabotaged",
+    "disabled", "recovered", "completed", "complete",
+}
+
+local function StripTrailingObjectiveVerb(text)
+    if type(text) ~= "string" or text == "" then return nil end
+    local lower = string.lower(text)
+    for _, verb in ipairs(OBJECTIVE_ACTION_VERBS) do
+        local suffix = " " .. verb
+        if #lower > #suffix and string.sub(lower, -#suffix) == suffix then
+            return string.sub(text, 1, #text - #suffix)
+        end
+    end
+    return nil
+end
+
 local function BuildCompletionFilter(activeObjs)
     if type(activeObjs) ~= "table" or #activeObjs == 0 then
         return nil
@@ -1246,14 +1583,23 @@ local function BuildCompletionFilter(activeObjs)
     local hasFinished = false
     local hasUnfinished = false
 
+    local function recordSubject(set, subj)
+        if not subj or subj == "" then return end
+        set[subj] = true
+        local base = StripTrailingObjectiveVerb(subj)
+        if base and base ~= "" then
+            set[base] = true
+        end
+    end
+
     for idx, o in ipairs(activeObjs) do
         local subj = ExtractObjectiveSubject(o.desc)
         if o.finished then
             hasFinished = true
-            if subj then finishedSubjects[subj] = true end
+            recordSubject(finishedSubjects, subj)
         else
             hasUnfinished = true
-            if subj then unfinishedSubjects[subj] = true end
+            recordSubject(unfinishedSubjects, subj)
         end
     end
 
@@ -1265,7 +1611,8 @@ local function BuildCompletionFilter(activeObjs)
         if type(text) ~= "string" or text == "" then return false end
         local lower = string.lower(text):gsub("%s+[Ss]lain$", ""):match("^%s*(.-)%s*$")
         if not lower or lower == "" then return false end
-        if set[lower] then return true end
+        local base = StripTrailingObjectiveVerb(lower)
+        if set[lower] or (base and set[base]) then return true end
         if set[lower .. "s"] or set[lower .. "es"] then return true end
         if #lower > 3 and string.sub(lower, -1) == "s" and set[string.sub(lower, 1, -2)] then
             return true
@@ -1291,39 +1638,212 @@ local function BuildCompletionFilter(activeObjs)
     }
 end
 
-function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
+local function MakeObjectDisplayLabel(objName, itemLabel)
+    if type(objName) ~= "string" or objName == "" or type(itemLabel) ~= "string" or itemLabel == "" then
+        return nil
+    end
+    local oLow = string.lower(objName)
+    local iLow = string.lower(itemLabel)
+    if oLow == iLow or string.find(oLow, iLow, 1, true) or string.find(iLow, oLow, 1, true) then
+        return nil
+    end
+    return objName .. " (" .. itemLabel .. ")"
+end
+
+local function FormatQuestSubtitle(sourceKind, mobs, sources, liveObjs)
+    local prefix = ""
+    if sourceKind == "turnin" then
+        prefix = "Ready to turn in: "
+    elseif sourceKind == "objects" then
+        prefix = "Ground Object: "
+    elseif sourceKind == "location" then
+        prefix = "Location: "
+    elseif sourceKind == "acquire" then
+        prefix = "Acquire/Craft • Turn in: "
+    elseif sourceKind == "npc" then
+        prefix = "Quest NPC: "
+    elseif sourceKind == "startItem" then
+        prefix = "Quest Item Drop: "
+    elseif sourceKind == "vendor" then
+        prefix = "Vendor: "
+    end
+
+    local labels = {}
+    if type(sources) == "table" and #sources > 0 then
+        for _, s in ipairs(sources) do
+            labels[#labels + 1] = s.displayLabel or s.name
+        end
+    elseif type(mobs) == "table" then
+        labels = mobs
+    end
+
+    if #labels == 0 then
+        if type(liveObjs) == "table" then
+            for _, o in ipairs(liveObjs) do
+                if o.desc and o.desc ~= "" and not o.finished then
+                    return "Objective: " .. o.desc
+                end
+            end
+        end
+        return "No linked targets in Questie DB"
+    elseif #labels <= 4 then
+        return prefix .. table.concat(labels, ", ")
+    else
+        return prefix .. labels[1] .. ", " .. labels[2] .. ", " .. labels[3] .. " (+" .. (#labels - 3) .. " more)"
+    end
+end
+
+function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyForTurnIn)
     local qdb = GetQuestieDB()
-    if not qdb or not questID then return {}, "none" end
+    if not qdb or not questID then return {}, "none", {} end
 
     local completionFilter = nil
     if onlyIncomplete then
-        local activeObjs = preloadedObjs or GetActiveObjectivesForQuestID(questID)
-        completionFilter = BuildCompletionFilter(activeObjs)
+        if isReadyForTurnIn == nil and C_QuestLog and C_QuestLog.ReadyForTurnIn then
+            isReadyForTurnIn = (SafeQuery(C_QuestLog.ReadyForTurnIn, questID) == true)
+        end
+        if isReadyForTurnIn == true then
+            completionFilter = {
+                allFinished = true,
+                rawObjs = preloadedObjs or {},
+                IsFinished = function() return true end,
+            }
+        else
+            local activeObjs = preloadedObjs or GetActiveObjectivesForQuestID(questID)
+            completionFilter = BuildCompletionFilter(activeObjs)
+        end
     end
 
-    local mobs, seen = {}, {}
-    local vendorMobs, vendorSeen = {}, {}
+    local isAllFinished = (completionFilter and completionFilter.allFinished) == true
     local questZoneID = SafeQuery(qdb.QueryQuestSingle, questID, "zoneOrSort")
     if type(questZoneID) ~= "number" or questZoneID <= 0 then
         questZoneID = nil
     end
 
-    local function collectItemForQuest(itemID)
-        local itemMobs, isVendorOnly = DB.GetMobsForItemID(itemID, questZoneID)
+    local mobSources, mobByLower = {}, {}
+    local objSources, objByLower = {}, {}
+    local vendorSources, vendorByLower = {}, {}
+
+    local function addMobSource(name, npcID)
+        if type(name) ~= "string" or name == "" then return end
+        local lower = string.lower(name)
+        local entry = mobByLower[lower]
+        if entry then
+            if npcID and not entry.npcID then entry.npcID = npcID end
+            return
+        end
+        entry = { name = name, npcID = npcID }
+        mobByLower[lower] = entry
+        mobSources[#mobSources + 1] = entry
+    end
+
+    local function addMobID(npcID)
+        local tmp, tmpSeen = {}, {}
+        local name = RecordNPCName(qdb, npcID, tmp, tmpSeen)
+        if name then addMobSource(name, npcID) end
+    end
+
+    local function addVendorSource(name, npcID)
+        if type(name) ~= "string" or name == "" then return end
+        local lower = string.lower(name)
+        local entry = vendorByLower[lower]
+        if entry then
+            if npcID and not entry.npcID then entry.npcID = npcID end
+            return
+        end
+        entry = { name = name, npcID = npcID }
+        vendorByLower[lower] = entry
+        vendorSources[#vendorSources + 1] = entry
+    end
+
+    local function addObjectID(objID, itemLabel, filterGenericChest, ignoreCompletion)
+        if not objID or not qdb.QueryObjectSingle then return end
+        local oName, oLower = GetEntityName(qdb, objectIndex, objID)
+        if not oName or not oLower then return end
+        if filterGenericChest and GENERIC_WORLD_CHEST_NAMES[oLower] then return end
+        if not ignoreCompletion and completionFilter and completionFilter.IsFinished(oName, nil) then return end
+
+        local entry = objByLower[oLower]
+        if entry then
+            if not entry._seenObjID[objID] then
+                entry._seenObjID[objID] = true
+                entry.objectIDs[#entry.objectIDs + 1] = objID
+            end
+            if not entry.displayLabel then
+                entry.displayLabel = MakeObjectDisplayLabel(oName, itemLabel)
+            end
+            return
+        end
+        entry = {
+            name = oName,
+            objectID = objID,
+            objectIDs = { objID },
+            isObject = true,
+            displayLabel = MakeObjectDisplayLabel(oName, itemLabel),
+            _seenObjID = { [objID] = true },
+        }
+        objByLower[oLower] = entry
+        objSources[#objSources + 1] = entry
+    end
+
+    local function addObjectWithOwnerCheck(objID, contextText, itemLabel, filterGenericChest)
+        if not objID or not qdb.QueryObjectSingle then return end
+        local oName, oLower = GetEntityName(qdb, objectIndex, objID)
+        if not oName or not oLower then return end
+        if filterGenericChest and GENERIC_WORLD_CHEST_NAMES[oLower] then return end
+        local ownerMobs, ownerSeen = {}, {}
+        ResolveObjectOwnerMobs(qdb, objID, contextText or itemLabel, ownerMobs, ownerSeen, questZoneID)
+        if #ownerMobs > 0 then
+            for _, m in ipairs(ownerMobs) do
+                addMobSource(m, mobIDByName[string.lower(m)])
+            end
+        else
+            addObjectID(objID, itemLabel, filterGenericChest)
+        end
+    end
+
+    local function collectItemForQuest(itemID, itemLabel)
+        local itemMobs, isVendorOnly, itemNpcSources, nonOwnedObjs = DB.GetMobsForItemID(itemID, questZoneID, false)
+        local npcIDByLower = {}
+        if type(itemNpcSources) == "table" then
+            for id, n in pairs(itemNpcSources) do
+                npcIDByLower[string.lower(n)] = npcIDByLower[string.lower(n)] or id
+            end
+        end
         if isVendorOnly then
             for _, m in ipairs(itemMobs) do
-                AddUnique(vendorMobs, vendorSeen, m)
+                addVendorSource(m, npcIDByLower[string.lower(m)])
             end
         else
             for _, m in ipairs(itemMobs) do
-                AddUnique(mobs, seen, m)
+                addMobSource(m, npcIDByLower[string.lower(m)])
+            end
+        end
+        if type(nonOwnedObjs) == "table" then
+            for _, oid in ipairs(nonOwnedObjs) do
+                addObjectID(oid, itemLabel, true)
             end
         end
     end
 
-    local objectives = SafeQuery(qdb.QueryQuestSingle, questID, "objectives")
+    local function finalizeSources(list)
+        local names, seenN, clean = {}, {}, {}
+        for _, s in ipairs(list) do
+            s._seenObjID = nil
+            if s.objectIDs and #s.objectIDs == 1 then
+                s.objectID = s.objectIDs[1]
+                s.objectIDs = nil
+            end
+            clean[#clean + 1] = s
+            AddUnique(names, seenN, s.name)
+        end
+        return names, clean
+    end
 
-    if not (completionFilter and completionFilter.allFinished) then
+    local objectives = SafeQuery(qdb.QueryQuestSingle, questID, "objectives")
+    local extraObjectives = SafeQuery(qdb.QueryQuestSingle, questID, "extraObjectives")
+
+    if not isAllFinished then
         if type(objectives) == "table" then
             -- [1] Creature kill objectives: { {npcID, text}, ... }
             if type(objectives[1]) == "table" then
@@ -1331,7 +1851,19 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
                     if type(obj) == "table" and obj[1] then
                         local npcName = SafeQuery(qdb.QueryNPCSingle, obj[1], "name")
                         if not (completionFilter and completionFilter.IsFinished(npcName, obj[2])) then
-                            RecordNPCName(qdb, obj[1], mobs, seen)
+                            addMobID(obj[1])
+                        end
+                    end
+                end
+            end
+
+            -- [2] Direct object objectives: { {objectID, text}, ... }
+            if type(objectives[2]) == "table" then
+                for _, obj in ipairs(objectives[2]) do
+                    if type(obj) == "table" and obj[1] then
+                        local objName = qdb.QueryObjectSingle and (GetEntityName(qdb, objectIndex, obj[1]) or nil)
+                        if not (completionFilter and completionFilter.IsFinished(objName, obj[2])) then
+                            addObjectWithOwnerCheck(obj[1], obj[2], nil, false)
                         end
                     end
                 end
@@ -1346,7 +1878,7 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
                             itemName = SafeQuery(qdb.QueryItemSingle, obj[1], "name")
                         end
                         if not (completionFilter and completionFilter.IsFinished(itemName, obj[2])) then
-                            collectItemForQuest(obj[1])
+                            collectItemForQuest(obj[1], itemName)
                         end
                     end
                 end
@@ -1363,13 +1895,13 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
                                 for _, npcID in ipairs(obj[1]) do
                                     local npcName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
                                     if not (completionFilter and completionFilter.IsFinished(npcName, nil)) then
-                                        RecordNPCName(qdb, npcID, mobs, seen)
+                                        addMobID(npcID)
                                         addedAny = true
                                     end
                                 end
                             end
                             if not addedAny and type(obj[2]) == "number" then
-                                RecordNPCName(qdb, obj[2], mobs, seen)
+                                addMobID(obj[2])
                             end
                         end
                     end
@@ -1379,10 +1911,10 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
             -- [6] Spell objectives: { {spellID, text, itemSourceID}, ... }
             if type(objectives[6]) == "table" then
                 for _, obj in ipairs(objectives[6]) do
-                    if type(obj) == "table" and obj[3] then
+                    if type(obj) == "table" and obj[3] and obj[3] > 0 then
                         local itemName = SafeQuery(qdb.QueryItemSingle, obj[3], "name")
                         if not (completionFilter and completionFilter.IsFinished(obj[2], itemName)) then
-                            collectItemForQuest(obj[3])
+                            collectItemForQuest(obj[3], itemName)
                         end
                     end
                 end
@@ -1394,12 +1926,11 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
             for _, itemID in ipairs(sourceItems) do
                 local itemName = SafeQuery(qdb.QueryItemSingle, itemID, "name")
                 if not (completionFilter and completionFilter.IsFinished(itemName, nil)) then
-                    collectItemForQuest(itemID)
+                    collectItemForQuest(itemID, itemName)
                 end
             end
         end
 
-        local extraObjectives = SafeQuery(qdb.QueryQuestSingle, questID, "extraObjectives")
         if type(extraObjectives) == "table" then
             for _, extraObj in ipairs(extraObjectives) do
                 if type(extraObj) == "table" and type(extraObj[5]) == "table" then
@@ -1418,28 +1949,28 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
                                 if ref[1] == "monster" and ref[2] then
                                     local npcName = SafeQuery(qdb.QueryNPCSingle, ref[2], "name")
                                     if not (completionFilter and completionFilter.IsFinished(npcName, nil)) then
-                                        RecordNPCName(qdb, ref[2], mobs, seen)
+                                        addMobID(ref[2])
                                     end
                                 elseif ref[1] == "item" and ref[2] then
                                     local itemName = SafeQuery(qdb.QueryItemSingle, ref[2], "name")
                                     if not (completionFilter and completionFilter.IsFinished(itemName, nil)) then
-                                        collectItemForQuest(ref[2])
+                                        collectItemForQuest(ref[2], itemName)
                                     end
                                 elseif ref[1] == "object" and ref[2] then
-                                    local objName = qdb.QueryObjectSingle and SafeQuery(qdb.QueryObjectSingle, ref[2], "name")
+                                    local objName = qdb.QueryObjectSingle and (GetEntityName(qdb, objectIndex, ref[2]) or nil)
                                     if not (completionFilter and completionFilter.IsFinished(objName, extraObj[3])) then
-                                        ResolveObjectOwnerMobs(qdb, ref[2], extraObj[3], mobs, seen, questZoneID)
+                                        addObjectWithOwnerCheck(ref[2], extraObj[3], nil, false)
                                     end
                                 elseif ref[1] == "killcredit" then
                                     if type(ref[2]) == "table" then
                                         for _, npcID in ipairs(ref[2]) do
                                             local npcName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
                                             if not (completionFilter and completionFilter.IsFinished(npcName, nil)) then
-                                                RecordNPCName(qdb, npcID, mobs, seen)
+                                                addMobID(npcID)
                                             end
                                         end
                                     elseif type(ref[2]) == "number" then
-                                        RecordNPCName(qdb, ref[2], mobs, seen)
+                                        addMobID(ref[2])
                                     end
                                 end
                             end
@@ -1449,86 +1980,116 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
             end
         end
 
-        -- [2] Direct object objectives (e.g. interact/destroy boss-spawned or guarded object)
-        if #mobs == 0 and type(objectives) == "table" and type(objectives[2]) == "table" then
-            for _, obj in ipairs(objectives[2]) do
-                if type(obj) == "table" and obj[1] then
-                    local objName = qdb.QueryObjectSingle and SafeQuery(qdb.QueryObjectSingle, obj[1], "name")
-                    if not (completionFilter and completionFilter.IsFinished(objName, obj[2])) then
-                        ResolveObjectOwnerMobs(qdb, obj[1], obj[2], mobs, seen, questZoneID)
+        -- Return combat targets, ground objects, or both (mixed)
+        if #mobSources > 0 or #objSources > 0 then
+            table.sort(mobSources, function(a, b) return a.name < b.name end)
+            table.sort(objSources, function(a, b) return a.name < b.name end)
+            if #mobSources > 0 and #objSources > 0 then
+                local combined = {}
+                for _, s in ipairs(mobSources) do combined[#combined + 1] = s end
+                for _, s in ipairs(objSources) do combined[#combined + 1] = s end
+                local names, clean = finalizeSources(combined)
+                return names, "mixed", clean
+            elseif #mobSources > 0 then
+                local names, clean = finalizeSources(mobSources)
+                return names, "mobs", clean
+            else
+                local names, clean = finalizeSources(objSources)
+                return names, "objects", clean
+            end
+        end
+
+        -- Vendor-only quest items (e.g. Frost Oil, Rhapsody Malt, Alterac Swiss)
+        if #vendorSources > 0 then
+            table.sort(vendorSources, function(a, b) return a.name < b.name end)
+            local names, clean = finalizeSources(vendorSources)
+            return names, "vendor", clean
+        end
+
+        -- Direct quest location coordinates: extraObjectives spawnList & triggerEnd (explore/escort/cleanse/fishing)
+        local spotSources, spotSeen = {}, {}
+        local spotIdx = 0
+        local questName = questNameCache[questID]
+        if questName == nil then
+            questName = SafeQuery(qdb.QueryQuestSingle, questID, "name") or ("Quest #" .. tostring(questID))
+        end
+
+        local function tryRegisterSpot(labelText, spawnList)
+            if type(spawnList) ~= "table" or next(spawnList) == nil then return end
+            local label = (type(labelText) == "string" and labelText ~= "") and labelText or questName
+            if type(label) ~= "string" or label == "" then return end
+            local lower = string.lower(label)
+            if spotSeen[lower] then return end
+            spotIdx = spotIdx + 1
+            local sKey = "spot:" .. tostring(questID) .. ":" .. tostring(spotIdx)
+            local sd = RegisterQuestSpot(label, sKey, questID, spawnList)
+            if sd then
+                spotSeen[lower] = true
+                spotSources[#spotSources + 1] = {
+                    name = label,
+                    isSpot = true,
+                    spotKey = sKey,
+                    questID = questID,
+                }
+            end
+        end
+
+        if type(extraObjectives) == "table" then
+            for _, extraObj in ipairs(extraObjectives) do
+                if type(extraObj) == "table" and type(extraObj[1]) == "table" and next(extraObj[1]) ~= nil then
+                    local skipExtra = false
+                    if completionFilter then
+                        local realIdx = extraObj[4]
+                        if type(realIdx) == "number" and completionFilter.rawObjs[realIdx] and completionFilter.rawObjs[realIdx].finished then
+                            skipExtra = true
+                        elseif completionFilter.IsFinished(extraObj[3], nil) then
+                            skipExtra = true
+                        end
+                    end
+                    if not skipExtra then
+                        tryRegisterSpot(extraObj[3], extraObj[1])
                     end
                 end
             end
         end
 
-        -- Fallback: scan quest objectivesText for exact full names of hostile/neutral NPCs in the quest's zone
-        if #mobs == 0 and questZoneID then
+        local triggerEnd = SafeQuery(qdb.QueryQuestSingle, questID, "triggerEnd")
+        if type(triggerEnd) == "table" and type(triggerEnd[2]) == "table" and next(triggerEnd[2]) ~= nil then
+            if not (completionFilter and completionFilter.IsFinished(triggerEnd[1], nil)) then
+                tryRegisterSpot(triggerEnd[1], triggerEnd[2])
+            end
+        end
+
+        if #spotSources > 0 then
+            local names, clean = finalizeSources(spotSources)
+            return names, "location", clean
+        end
+
+        -- Last-resort combat fallback: scan objectivesText for exact full names of strictly hostile NPCs in the quest's zone,
+        -- excluding quest-givers & turn-in NPCs so gathering/delivery quests are never hijacked.
+        if questZoneID then
             local objTexts = SafeQuery(qdb.QueryQuestSingle, questID, "objectivesText")
             if type(objTexts) == "table" and #objTexts > 0 then
+                local excludedNPCs = {}
+                local sbCheck = SafeQuery(qdb.QueryQuestSingle, questID, "startedBy")
+                local fbCheck = SafeQuery(qdb.QueryQuestSingle, questID, "finishedBy")
+                if type(sbCheck) == "table" and type(sbCheck[1]) == "table" then
+                    for _, id in ipairs(sbCheck[1]) do excludedNPCs[id] = true end
+                end
+                if type(fbCheck) == "table" and type(fbCheck[1]) == "table" then
+                    for _, id in ipairs(fbCheck[1]) do excludedNPCs[id] = true end
+                end
                 local combined = string.lower(table.concat(objTexts, " "))
                 local zIndex = EnsureZoneNPCsIndex(qdb)
                 local zoneNPCs = zIndex[questZoneID]
                 if zoneNPCs then
                     for _, npcID in ipairs(zoneNPCs) do
-                        local lowerName = GetCachedNPCLower(qdb, npcID)
-                        if lowerName and #lowerName >= 5 and IsWordMatchInText(combined, lowerName) then
-                            local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
-                            if IsHostileOrNeutralToPlayer(friendly) and not (completionFilter and completionFilter.IsFinished(lowerName, nil)) then
-                                RecordNPCName(qdb, npcID, mobs, seen)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
-        if #mobs > 0 then
-            table.sort(mobs)
-            return mobs, "mobs"
-        end
-
-        -- Vendor-only quest items (e.g. Frost Oil, Rhapsody Malt)
-        if #vendorMobs > 0 then
-            table.sort(vendorMobs)
-            return vendorMobs, "vendor"
-        end
-    end
-
-    -- Ground objects fallback for pure object/gather quests (e.g. A Plague Upon Thee -> Plagueland Termites, Barov Family Fortune -> Deeds)
-    if not (completionFilter and completionFilter.allFinished) and qdb.QueryObjectSingle then
-        local objNames, objSeen = {}, {}
-        local function addObjectID(objID)
-            if not objID then return end
-            local oName = GetEntityName(qdb, objectIndex, objID)
-            if oName then
-                if not (completionFilter and completionFilter.IsFinished(oName, nil)) then
-                    AddUnique(objNames, objSeen, oName)
-                end
-            end
-        end
-
-        if type(objectives) == "table" then
-            if type(objectives[2]) == "table" then
-                for _, obj in ipairs(objectives[2]) do
-                    if type(obj) == "table" and obj[1] then
-                        if not (completionFilter and completionFilter.IsFinished(obj[2], nil)) then
-                            addObjectID(obj[1])
-                        end
-                    end
-                end
-            end
-            if type(objectives[3]) == "table" then
-                for _, obj in ipairs(objectives[3]) do
-                    if type(obj) == "table" and obj[1] then
-                        local itemName = itemNameCache[obj[1]]
-                        if itemName == nil then
-                            itemName = SafeQuery(qdb.QueryItemSingle, obj[1], "name")
-                        end
-                        if not (completionFilter and completionFilter.IsFinished(itemName, obj[2])) then
-                            local objDrops = SafeQuery(qdb.QueryItemSingle, obj[1], "objectDrops")
-                            if type(objDrops) == "table" then
-                                for _, oid in ipairs(objDrops) do
-                                    addObjectID(oid)
+                        if not excludedNPCs[npcID] then
+                            local lowerName = GetCachedNPCLower(qdb, npcID)
+                            if lowerName and #lowerName >= 5 and IsWordMatchInText(combined, lowerName) then
+                                local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
+                                if (not friendly or friendly == "") and not (completionFilter and completionFilter.IsFinished(lowerName, nil)) then
+                                    addMobID(npcID)
                                 end
                             end
                         end
@@ -1537,61 +2098,90 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs)
             end
         end
 
-        if #objNames > 0 then
-            table.sort(objNames)
-            return objNames, "objects"
+        if #mobSources > 0 then
+            table.sort(mobSources, function(a, b) return a.name < b.name end)
+            local names, clean = finalizeSources(mobSources)
+            return names, "mobs", clean
         end
     end
 
-    -- Fallback for completed quests (turn-in NPC) or pure non-combat quests (talk-to, delivery, find-NPC, item-started):
+    -- Fallback for completed quests (turn-in NPC/object), DB quest-start items, or pure non-combat/crafting quests:
     local startedBy = SafeQuery(qdb.QueryQuestSingle, questID, "startedBy")
-    if not (completionFilter and completionFilter.allFinished) then
-        -- 1) Mobs dropping quest-starting items (startedBy[3])
+    if not isAllFinished and not onlyIncomplete then
+        -- 1) Mobs & ground objects dropping quest-starting items (startedBy[3]) — only in Quest DB browsing
         if type(startedBy) == "table" and type(startedBy[3]) == "table" then
             for _, itemID in ipairs(startedBy[3]) do
-                local itemMobs = DB.GetMobsForItemID(itemID, questZoneID)
-                for _, m in ipairs(itemMobs) do
-                    AddUnique(mobs, seen, m)
-                end
+                local itemName = SafeQuery(qdb.QueryItemSingle, itemID, "name")
+                collectItemForQuest(itemID, itemName)
             end
         end
-        if #mobs > 0 then
-            table.sort(mobs)
-            return mobs, "startItem"
+        if #mobSources > 0 or #objSources > 0 then
+            table.sort(mobSources, function(a, b) return a.name < b.name end)
+            table.sort(objSources, function(a, b) return a.name < b.name end)
+            local combined = {}
+            for _, s in ipairs(mobSources) do combined[#combined + 1] = s end
+            for _, s in ipairs(objSources) do combined[#combined + 1] = s end
+            local names, clean = finalizeSources(combined)
+            return names, "startItem", clean
         end
     end
 
-    -- Turn-in / quest-giver NPCs when quest is ready to turn in OR has no unresolved item/object objectives
-    local isAllFinished = (completionFilter and completionFilter.allFinished)
-    local hasUnresolvedItemOrObject = (not isAllFinished) and type(objectives) == "table"
-        and ((type(objectives[2]) == "table" and #objectives[2] > 0)
-            or (type(objectives[3]) == "table" and #objectives[3] > 0))
-    if not hasUnresolvedItemOrObject then
-        -- 2) Turn-in NPCs (finishedBy[1])
-        local finishedBy = SafeQuery(qdb.QueryQuestSingle, questID, "finishedBy")
-        if type(finishedBy) == "table" and type(finishedBy[1]) == "table" then
+    local hasUnresolvedObj = (not isAllFinished) and type(objectives) == "table"
+        and ((type(objectives[1]) == "table" and #objectives[1] > 0)
+            or (type(objectives[2]) == "table" and #objectives[2] > 0)
+            or (type(objectives[3]) == "table" and #objectives[3] > 0)
+            or (type(objectives[5]) == "table" and #objectives[5] > 0)
+            or (type(objectives[6]) == "table" and #objectives[6] > 0))
+
+    -- 2) Turn-in NPCs (finishedBy[1]) and Turn-in Objects (finishedBy[2])
+    local finishedBy = SafeQuery(qdb.QueryQuestSingle, questID, "finishedBy")
+    if type(finishedBy) == "table" then
+        if type(finishedBy[1]) == "table" then
             for _, npcID in ipairs(finishedBy[1]) do
-                RecordNPCName(qdb, npcID, mobs, seen)
+                addMobID(npcID)
             end
         end
-        if #mobs > 0 then
-            table.sort(mobs)
-            return mobs, isAllFinished and "turnin" or "npc"
+        if type(finishedBy[2]) == "table" then
+            for _, objID in ipairs(finishedBy[2]) do
+                addObjectID(objID, nil, false, true)
+            end
         end
+    end
+    if #mobSources > 0 or #objSources > 0 then
+        table.sort(mobSources, function(a, b) return a.name < b.name end)
+        table.sort(objSources, function(a, b) return a.name < b.name end)
+        local combined = {}
+        for _, s in ipairs(mobSources) do combined[#combined + 1] = s end
+        for _, s in ipairs(objSources) do combined[#combined + 1] = s end
+        local names, clean = finalizeSources(combined)
+        local kind = isAllFinished and "turnin" or (hasUnresolvedObj and "acquire" or "npc")
+        return names, kind, clean
+    end
 
-        -- 3) Quest-giver NPCs (startedBy[1])
-        if not isAllFinished and type(startedBy) == "table" and type(startedBy[1]) == "table" then
+    -- 3) Quest-giver NPCs (startedBy[1]) and Quest-giver Objects (startedBy[2])
+    if not isAllFinished and type(startedBy) == "table" then
+        if type(startedBy[1]) == "table" then
             for _, npcID in ipairs(startedBy[1]) do
-                RecordNPCName(qdb, npcID, mobs, seen)
+                addMobID(npcID)
             end
         end
-        if #mobs > 0 then
-            table.sort(mobs)
-            return mobs, "npc"
+        if type(startedBy[2]) == "table" then
+            for _, objID in ipairs(startedBy[2]) do
+                addObjectID(objID, nil, false, true)
+            end
+        end
+        if #mobSources > 0 or #objSources > 0 then
+            table.sort(mobSources, function(a, b) return a.name < b.name end)
+            table.sort(objSources, function(a, b) return a.name < b.name end)
+            local combined = {}
+            for _, s in ipairs(mobSources) do combined[#combined + 1] = s end
+            for _, s in ipairs(objSources) do combined[#combined + 1] = s end
+            local names, clean = finalizeSources(combined)
+            return names, hasUnresolvedObj and "acquire" or "npc", clean
         end
     end
 
-    return mobs, "none"
+    return {}, "none", {}
 end
 
 local function ExtractMonsterNameFromObjective(desc)
@@ -1693,13 +2283,25 @@ function DB.GetActiveQuests(filterLower)
             or string.find(string.lower(area), filterLower, 1, true)
 
         local mobs, seen = {}, {}
+        local sources, seenSourceKey = {}, {}
         local sourceKind = "none"
 
         if q.questID and q.questID > 0 and qdb then
-            local qMobs, qKind = DB.GetMobsForQuestID(q.questID, true, q.objectives)
+            local qMobs, qKind, qSources = DB.GetMobsForQuestID(q.questID, true, q.objectives, q.complete)
             sourceKind = qKind or "none"
-            for _, m in ipairs(qMobs) do
-                AddUnique(mobs, seen, m)
+            if type(qSources) == "table" and #qSources > 0 then
+                for _, src in ipairs(qSources) do
+                    local sk = (src.isSpot and "s:" or (src.isObject and "o:" or "m:")) .. string.lower(src.name)
+                    if not seenSourceKey[sk] then
+                        seenSourceKey[sk] = true
+                        sources[#sources + 1] = src
+                    end
+                    AddUnique(mobs, seen, src.name)
+                end
+            else
+                for _, m in ipairs(qMobs) do
+                    AddUnique(mobs, seen, m)
+                end
             end
         end
 
@@ -1711,8 +2313,30 @@ function DB.GetActiveQuests(filterLower)
                 if obj.objType == "monster" and not obj.finished then
                     local mName = ExtractMonsterNameFromObjective(obj.desc)
                     if mName then
-                        AddUnique(mobs, seen, mName)
-                        sourceKind = "mobs"
+                        local sk = "m:" .. string.lower(mName)
+                        if not seen[mName] and not seenSourceKey[sk] then
+                            AddUnique(mobs, seen, mName)
+                            seenSourceKey[sk] = true
+                            sources[#sources + 1] = { name = mName, npcID = DB.GetMobNPCID(mName) }
+                            sourceKind = (sourceKind == "objects" or sourceKind == "mixed") and "mixed" or "mobs"
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Fallback for brand-new custom quests with object objectives not yet in QuestieDB
+        if #mobs == 0 and not q.complete then
+            for _, obj in ipairs(q.objectives) do
+                if obj.desc and obj.objType == "object" and not obj.finished then
+                    local rawName = ExtractMonsterNameFromObjective(obj.desc)
+                    if rawName and rawName ~= "" then
+                        local oName = StripTrailingObjectiveVerb(rawName) or rawName
+                        if oName ~= "" and not seen[oName] then
+                            AddUnique(mobs, seen, oName)
+                            sources[#sources + 1] = { name = oName, isObject = true }
+                            sourceKind = "objects"
+                        end
                     end
                 end
             end
@@ -1725,32 +2349,18 @@ function DB.GetActiveQuests(filterLower)
                     break
                 end
             end
+            if not matchesFilter then
+                for _, s in ipairs(sources) do
+                    if s.displayLabel and string.find(string.lower(s.displayLabel), filterLower, 1, true) then
+                        matchesFilter = true
+                        break
+                    end
+                end
+            end
         end
 
-        local hasFilter = (filterLower ~= nil and filterLower ~= "")
-        if matchesFilter and (#mobs > 0 or hasFilter) then
-            table.sort(mobs)
-            local prefix = ""
-            if sourceKind == "turnin" then
-                prefix = "Ready to turn in: "
-            elseif sourceKind == "objects" then
-                prefix = "Ground Object: "
-            elseif sourceKind == "npc" then
-                prefix = "Quest NPC: "
-            elseif sourceKind == "startItem" then
-                prefix = "Quest Item Drop: "
-            elseif sourceKind == "vendor" then
-                prefix = "Vendor: "
-            end
-            local subtitle
-            if #mobs == 0 then
-                subtitle = "No linked NPCs in Questie DB (object-only quest — search mob name directly)"
-            elseif #mobs <= 4 then
-                subtitle = prefix .. table.concat(mobs, ", ")
-            else
-                subtitle = prefix .. table.concat({ mobs[1], mobs[2], mobs[3] }, ", ") .. " (+" .. (#mobs - 3) .. " more)"
-            end
-
+        if matchesFilter then
+            local subtitle = FormatQuestSubtitle(sourceKind, mobs, sources, q.objectives)
             results[#results + 1] = {
                 kind = "ACTIVE",
                 tag = "Quest Log",
@@ -1758,6 +2368,8 @@ function DB.GetActiveQuests(filterLower)
                 questTitle = q.title,
                 subtitle = subtitle,
                 mobs = mobs,
+                sources = (#sources > 0) and sources or nil,
+                sourceKind = sourceKind,
                 questID = q.questID,
                 area = area,
                 icon = ICON_QUEST_ACTIVE,
@@ -1980,7 +2592,7 @@ local function GetQuestTargetsMeta(questID)
         if type(objectives[2]) == "table" and qdb.QueryObjectSingle then
             for _, obj in ipairs(objectives[2]) do
                 if type(obj) == "table" and obj[1] then
-                    local oName = SafeQuery(qdb.QueryObjectSingle, obj[1], "name")
+                    local oName = GetEntityName(qdb, objectIndex, obj[1])
                     if type(oName) == "string" and oName ~= "" then
                         meta.allTargets[string.lower(oName)] = true
                     end
@@ -2003,7 +2615,7 @@ local function GetQuestTargetsMeta(questID)
                     local objDrops = SafeQuery(qdb.QueryItemSingle, itemID, "objectDrops")
                     if type(objDrops) == "table" and qdb.QueryObjectSingle then
                         for _, oid in ipairs(objDrops) do
-                            local oName = SafeQuery(qdb.QueryObjectSingle, oid, "name")
+                            local oName = GetEntityName(qdb, objectIndex, oid)
                             if type(oName) == "string" and oName ~= "" then
                                 linkTargetItem(oName, itemName)
                             end
@@ -2026,6 +2638,42 @@ local function GetQuestTargetsMeta(questID)
                             end
                         end
                     end
+                end
+            end
+        end
+    end
+
+    -- Also include extraObjectives objects and finishedBy turn-in NPCs/objects so tooltips show active quests for them
+    local extraObjs = SafeQuery(qdb.QueryQuestSingle, questID, "extraObjectives")
+    if type(extraObjs) == "table" and qdb.QueryObjectSingle then
+        for _, eo in ipairs(extraObjs) do
+            if type(eo) == "table" and type(eo[5]) == "table" then
+                for _, ref in ipairs(eo[5]) do
+                    if type(ref) == "table" and ref[1] == "object" and ref[2] then
+                        local oName = GetEntityName(qdb, objectIndex, ref[2])
+                        if type(oName) == "string" and oName ~= "" then
+                            meta.allTargets[string.lower(oName)] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local finishedBy = SafeQuery(qdb.QueryQuestSingle, questID, "finishedBy")
+    if type(finishedBy) == "table" then
+        if type(finishedBy[1]) == "table" then
+            for _, npcID in ipairs(finishedBy[1]) do
+                local nName = SafeQuery(qdb.QueryNPCSingle, npcID, "name")
+                if type(nName) == "string" and nName ~= "" then
+                    meta.allTargets[string.lower(nName)] = true
+                end
+            end
+        end
+        if type(finishedBy[2]) == "table" and qdb.QueryObjectSingle then
+            for _, oid in ipairs(finishedBy[2]) do
+                local oName = GetEntityName(qdb, objectIndex, oid)
+                if type(oName) == "string" and oName ~= "" then
+                    meta.allTargets[string.lower(oName)] = true
                 end
             end
         end
@@ -2425,26 +3073,9 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, ste
                     tier = 3 + areaTier
                 end
                 if tier and #buckets[tier] < limit then
-                    local mobs, sourceKind = DB.GetMobsForQuestID(questID)
+                    local mobs, sourceKind, sources = DB.GetMobsForQuestID(questID)
                     local level = SafeQuery(qdb.QueryQuestSingle, questID, "questLevel") or 0
-                    local prefix = ""
-                    if sourceKind == "objects" then
-                        prefix = "Ground Object: "
-                    elseif sourceKind == "npc" then
-                        prefix = "Quest NPC: "
-                    elseif sourceKind == "startItem" then
-                        prefix = "Quest Item Drop: "
-                    elseif sourceKind == "vendor" then
-                        prefix = "Vendor: "
-                    end
-                    local subtitle
-                    if #mobs == 0 then
-                        subtitle = "No linked NPCs in Questie DB (object-only quest)"
-                    elseif #mobs <= 4 then
-                        subtitle = prefix .. table.concat(mobs, ", ")
-                    else
-                        subtitle = prefix .. table.concat({ mobs[1], mobs[2], mobs[3] }, ", ") .. " (+" .. (#mobs - 3) .. " more)"
-                    end
+                    local subtitle = FormatQuestSubtitle(sourceKind, mobs, sources)
 
                     buckets[tier][#buckets[tier] + 1] = {
                         kind = "QUEST",
@@ -2453,6 +3084,8 @@ local function SearchQuestieQuests(queryLower, results, seenQuestIDs, limit, ste
                         questTitle = name,
                         subtitle = subtitle,
                         mobs = mobs,
+                        sources = (#sources > 0) and sources or nil,
+                        sourceKind = sourceKind,
                         questID = questID,
                         area = area,
                         icon = ICON_QUEST_DB,
@@ -2671,12 +3304,27 @@ local function SearchQuestieObjects(queryLower, results, limit, stepFn)
                         end
                     end
                 end
-                if spawnCount > 0 then
-                    local uiMap = firstZone and DB.AreaIdToUiMapId(firstZone)
-                    local zName = firstZone and DB.GetZoneName(uiMap, firstZone)
-                    local sub = zName
-                        and string.format("Ground Object • %s (%d spawns)", zName, spawnCount)
-                        or string.format("Ground Object • %d spawn point(s)", spawnCount)
+                local fallbackZone = nil
+                if spawnCount == 0 then
+                    local zID = SafeQuery(qdb.QueryObjectSingle, objID, "zoneID")
+                    if type(zID) == "number" and zID > 0 and (DB.GetDungeonArea(zID) or (DB.AreaIdToUiMapId(zID) or 0) > 0) then
+                        fallbackZone = zID
+                    end
+                end
+                if spawnCount > 0 or fallbackZone then
+                    local zoneRef = firstZone or fallbackZone
+                    local uiMap = zoneRef and DB.AreaIdToUiMapId(zoneRef)
+                    local zName = zoneRef and DB.GetZoneName(uiMap, zoneRef)
+                    local sub
+                    if spawnCount > 0 then
+                        sub = zName
+                            and string.format("Ground Object • %s (%d spawns)", zName, spawnCount)
+                            or string.format("Ground Object • %d spawn point(s)", spawnCount)
+                    else
+                        sub = zName
+                            and string.format("Ground Object • %s (zone-wide)", zName)
+                            or "Ground Object"
+                    end
                     local row = {
                         kind = "OBJECT",
                         tag = "Object",
