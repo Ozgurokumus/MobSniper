@@ -1647,6 +1647,11 @@ local function CreateTargetButton()
                 GameTooltip:AddLine(" - " .. (NS.FormatPlayerRule and NS.FormatPlayerRule(entry.rule) or ""), 1, 1, 1)
             end
         end
+        local mobPlateWarn = NS.GetMobNameplateWarning and NS.GetMobNameplateWarning()
+        if mobPlateWarn then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("! " .. mobPlateWarn, 1, 0.75, 0.2, true)
+        end
         GameTooltip:Show()
     end)
 

@@ -276,6 +276,26 @@ function DB.GetMobNPCID(mobName)
     return mobIDByName[lower]
 end
 
+function DB.GetMobNPCIDs(mobName)
+    if type(mobName) ~= "string" or mobName == "" then return nil end
+    local lower = string.lower(mobName)
+    local out, seen = {}, {}
+    local function addID(id)
+        if type(id) == "number" and id > 0 and not seen[id] then
+            seen[id] = true
+            out[#out + 1] = id
+        end
+    end
+    addID(DB.GetMobNPCID(mobName))
+    local indexed = npcIndex and npcIndex.idsByName and npcIndex.idsByName[lower]
+    if type(indexed) == "table" then
+        for _, id in ipairs(indexed) do
+            addID(id)
+        end
+    end
+    return (#out > 0) and out or nil
+end
+
 local function GetZoneDB()
     if cachedZoneDB then
         return cachedZoneDB

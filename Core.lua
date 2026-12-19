@@ -90,16 +90,21 @@ end
 local ADDON_PREFIX = "MobSniper"
 local SOUND_BELL_ID = (SOUNDKIT and SOUNDKIT.TELL_MESSAGE) or 3081 -- Soft smooth whisper chime
 local ALERT_COOLDOWN = 45
+local SECRET_ALERT_COOLDOWN = 6
 local ANNOUNCE_COOLDOWN = 30
 local MAX_MACRO_LEN = 255
 
 local watchLookup = {}
+local watchNPCIDLookup = {}
+local activeNameplates = {}
+local activeSpottedTokens = {}
 local alertedGUIDs = {}
 local announcedGUIDs = {}
 local syncedGUIDs = {}
 local alertedObjectSpots = {}
 local pendingMacroUpdate = false
 local pendingClickRegUpdate = false
+local pendingNameplateBoost = false
 local scanTicker = nil
 local pendingCallout
 local unreadableCalloutAt
@@ -296,10 +301,44 @@ function NS.IsObjectTarget(name)
     return false
 end
 
+local function IndexMobNPCIDs(name, lower)
+    if type(name) ~= "string" or name == "" then return end
+    if NS.IsObjectTarget(name) or NS.IsLocationSpot(name) then return end
+    lower = lower or string.lower(name)
+    local meta = MobSniperDB and type(MobSniperDB.watchedTargets) == "table" and MobSniperDB.watchedTargets[lower]
+    if meta and type(meta.npcID) == "number" and meta.npcID > 0 then
+        watchNPCIDLookup[meta.npcID] = name
+    end
+    if MobSniperDB and type(MobSniperDB.npcIDs) == "table" then
+        local savedID = MobSniperDB.npcIDs[lower]
+        if type(savedID) == "number" and savedID > 0 then
+            watchNPCIDLookup[savedID] = name
+        end
+    end
+    if NS.DB and NS.DB.GetMobNPCIDs then
+        local ids = NS.DB.GetMobNPCIDs(name)
+        if type(ids) == "table" then
+            for _, id in ipairs(ids) do
+                if type(id) == "number" and id > 0 then
+                    watchNPCIDLookup[id] = name
+                end
+            end
+        end
+    elseif NS.DB and NS.DB.GetMobNPCID then
+        local id = NS.DB.GetMobNPCID(name)
+        if type(id) == "number" and id > 0 then
+            watchNPCIDLookup[id] = name
+        end
+    end
+end
+
 local function RebuildLookup()
     wipe(watchLookup)
+    wipe(watchNPCIDLookup)
     for _, name in ipairs(MobSniperDB.watchList) do
-        watchLookup[string.lower(name)] = name
+        local lower = string.lower(name)
+        watchLookup[lower] = name
+        IndexMobNPCIDs(name, lower)
     end
 end
 
@@ -526,8 +565,22 @@ function NS.GetPlayerFilterSummary()
     return string.format("%d combos (%s + %d more)", #active, NS.FormatPlayerRule(active[1].rule), #active - 1)
 end
 
+function NS.HasTargetableWatchedMob()
+    if not MobSniperDB or type(MobSniperDB.watchList) ~= "table" then return false end
+    for _, m in ipairs(MobSniperDB.watchList) do
+        if not NS.IsObjectTarget(m) and not NS.IsLocationSpot(m) then
+            return true
+        end
+    end
+    return false
+end
+
 function NS.BoostNameplateDistance()
-    if InCombatLockdown and InCombatLockdown() then return end
+    if InCombatLockdown and InCombatLockdown() then
+        pendingNameplateBoost = true
+        return
+    end
+    pendingNameplateBoost = false
     local getCVar = (C_CVar and C_CVar.GetCVar) or GetCVar
     local setCVar = (C_CVar and C_CVar.SetCVar) or SetCVar
     if not getCVar or not setCVar then return end
@@ -536,6 +589,54 @@ function NS.BoostNameplateDistance()
     if cur ~= 45 then
         pcall(setCVar, "nameplateMaxDistance", "45")
     end
+end
+
+function NS.GetMobNameplateWarning()
+    if not MobSniperDB or not MobSniperDB.autoScan or not NS.HasTargetableWatchedMob() then
+        return nil
+    end
+    local showEnemies = SafeGetCVar("nameplateShowEnemies")
+    if showEnemies ~= nil and tostring(showEnemies) == "0" then
+        return "Enemy Nameplates are OFF — press V (or run /ms plates) for hands-free mob alerts.", "enemies"
+    end
+    local showAll = SafeGetCVar("nameplateShowAll")
+    if showAll ~= nil and tostring(showAll) == "0" then
+        return "Always Show Nameplates is OFF — out-of-combat mobs won't auto-alert until hovered (run /ms plates).", "all"
+    end
+    local showMinus = SafeGetCVar("nameplateShowEnemyMinus")
+    if showMinus ~= nil and tostring(showMinus) == "0" then
+        return "Minor Enemy Nameplates are OFF — some minor mobs won't auto-alert until hovered (run /ms plates).", "minus"
+    end
+    return nil
+end
+
+local lastMobPlateWarnAt = 0
+local lastMobPlateWarnKind = nil
+local function WarnMobNameplatesIfNeeded()
+    local msg, kind = NS.GetMobNameplateWarning()
+    if not msg then return end
+    local now = GetTime and GetTime() or 0
+    if lastMobPlateWarnKind == kind and lastMobPlateWarnAt > 0 and (now - lastMobPlateWarnAt) < 120 then return end
+    lastMobPlateWarnAt = now
+    lastMobPlateWarnKind = kind
+    Print("|cffffbb33Tip:|r " .. msg)
+end
+
+function NS.EnableOptimalMobNameplates()
+    if InCombatLockdown and InCombatLockdown() then
+        Print("Leave combat first to update Nameplate settings.")
+        return false
+    end
+    SafeSetCVar("nameplateShowEnemies", "1")
+    SafeSetCVar("nameplateShowAll", "1")
+    SafeSetCVar("nameplateShowEnemyMinus", "1")
+    SafeSetCVar("nameplateMaxDistance", "45")
+    lastMobPlateWarnAt = 0
+    lastMobPlateWarnKind = nil
+    Print("Optimal mob nameplates enabled (|cff22ff77Enemies ON|r, |cff22ff77Always Show ON|r, |cff22ff77Minor ON|r, |cff22ff7745 yd max|r).")
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.ScanNearbyUnits then NS.ScanNearbyUnits() end
+    return true
 end
 
 function NS.NeedsFriendlyNameplates()
@@ -787,6 +888,9 @@ function NS.UpdateSecureButton()
 
     if InCombatLockdown() then
         pendingMacroUpdate = true
+        if NS.UpdateButtonVisuals then
+            NS.UpdateButtonVisuals()
+        end
         return
     end
 
@@ -821,11 +925,16 @@ local function NotifyWatchListChanged()
         NS.currentNearbyMob = nil
         NS.currentNearbyIsPlayer = false
     end
+    if MobSniperDB and MobSniperDB.autoScan and NS.HasTargetableWatchedMob() then
+        NS.BoostNameplateDistance()
+        WarnMobNameplatesIfNeeded()
+    end
     NS.UpdateSecureButton()
     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
     if NS.RefreshResultCheckboxes then NS.RefreshResultCheckboxes() end
     if NS.Map and NS.Map.RefreshPins then NS.Map.RefreshPins() end
     if NS.RefreshSideMap then NS.RefreshSideMap() end
+    if NS.ScanNearbyUnits then NS.ScanNearbyUnits() end
 end
 
 --------------------------------------------------------------------------------
@@ -1054,6 +1163,7 @@ function NS.AddMob(name, silent, isObject, quest, source)
 
     table.insert(MobSniperDB.watchList, name)
     watchLookup[lower] = name
+    IndexMobNPCIDs(name, lower)
     NS.RecordRecentSnipe(name, { kind = "watched", isObject = MobSniperDB.watchedObjects[lower] })
     NotifyWatchListChanged()
     if not silent then
@@ -1077,6 +1187,8 @@ function NS.AddMobs(mobs, replaceExisting, isObject, quest)
     if replaceExisting then
         wipe(MobSniperDB.watchList)
         wipe(watchLookup)
+        wipe(watchNPCIDLookup)
+        wipe(activeSpottedTokens)
         if type(MobSniperDB.watchQuests) == "table" then
             wipe(MobSniperDB.watchQuests)
         end
@@ -1119,6 +1231,7 @@ function NS.AddMobs(mobs, replaceExisting, isObject, quest)
                     end
                     table.insert(MobSniperDB.watchList, name)
                     watchLookup[lower] = name
+                    IndexMobNPCIDs(name, lower)
                     NS.RecordRecentSnipe(name, { kind = "watched", isObject = MobSniperDB.watchedObjects[lower] })
                     added = added + 1
                 end
@@ -1147,6 +1260,11 @@ function NS.RemoveMob(name)
     if type(MobSniperDB.watchQuests) == "table" then
         MobSniperDB.watchQuests[lower] = nil
     end
+    for tok, spottedLower in pairs(activeSpottedTokens) do
+        if spottedLower == lower then
+            activeSpottedTokens[tok] = nil
+        end
+    end
     RebuildLookup()
     NotifyWatchListChanged()
 end
@@ -1164,6 +1282,7 @@ end
 function NS.ClearWatchList()
     wipe(MobSniperDB.watchList)
     wipe(watchLookup)
+    wipe(watchNPCIDLookup)
     wipe(MobSniperDB.watchQuests)
     if type(MobSniperDB.watchedObjects) == "table" then
         wipe(MobSniperDB.watchedObjects)
@@ -1172,6 +1291,7 @@ function NS.ClearWatchList()
         wipe(MobSniperDB.watchedTargets)
     end
     wipe(alertedGUIDs)
+    wipe(activeSpottedTokens)
     wipe(announcedGUIDs)
     wipe(alertedObjectSpots)
     NS.currentNearbyMob = nil
@@ -1303,7 +1423,8 @@ local function ExtractNPCIDFromGUID(guid)
 end
 
 local function GetBestUnitName(unit)
-    if not SafeUnitExists(unit) then return nil end
+    if not unit or IsSecret(unit) then return nil end
+    if SafeBool(UnitExists(unit), nil) == false then return nil end
     local rawName, rawSecond = UnitName(unit)
     local name = SafeString(rawName)
     if not name or name == "" then return nil end
@@ -1326,11 +1447,11 @@ local function GetBestUnitName(unit)
             end
         end
     end
-    return name, isPlayerMatch, shortName
+    return name
 end
 NS.GetBestUnitName = GetBestUnitName
 
-local LIVE_UNIT_TOKENS = { "target", "mouseover", "focus", "targettarget", "player", "pet" }
+local LIVE_UNIT_TOKENS = { "target", "mouseover", "focus", "targettarget", "softenemy", "softfriend", "softinteract", "player", "pet" }
 for i = 1, 4 do LIVE_UNIT_TOKENS[#LIVE_UNIT_TOKENS + 1] = "party" .. i end
 for i = 1, 40 do LIVE_UNIT_TOKENS[#LIVE_UNIT_TOKENS + 1] = "nameplate" .. i end
 for i = 1, 40 do LIVE_UNIT_TOKENS[#LIVE_UNIT_TOKENS + 1] = "raid" .. i end
@@ -1339,17 +1460,27 @@ function NS.FindLiveUnitForName(targetName)
     targetName = SafeString(targetName)
     if not targetName or targetName == "" then return nil end
     local want = string.lower(targetName)
-    for _, u in ipairs(LIVE_UNIT_TOKENS) do
+    local checked = {}
+    local function MatchesToken(u)
+        if not u or checked[u] then return false end
+        checked[u] = true
         if SafeUnitExists(u) then
             local full = GetBestUnitName(u)
             if full and string.lower(full) == want then
-                return u
+                return true
             end
             local short = SafeString(UnitName(u))
             if short and string.lower(short) == want then
-                return u
+                return true
             end
         end
+        return false
+    end
+    for u in pairs(activeNameplates) do
+        if MatchesToken(u) then return u end
+    end
+    for _, u in ipairs(LIVE_UNIT_TOKENS) do
+        if MatchesToken(u) then return u end
     end
     return nil
 end
@@ -1375,6 +1506,10 @@ local function MatchesPlayerFilter(unit)
     if not NS.IsPlayerFilterActive() then return false end
     if not UnitIsPlayer or not UnitClass then return false end
     if not SafeBool(UnitIsPlayer(unit), false) then return false end
+    -- Guard against self-matching even when UnitIsUnit(unit, "player") returns a secret value
+    local uGuid = SafeString(UnitGUID(unit))
+    local pGuid = SafeString(UnitGUID("player"))
+    if uGuid and pGuid and uGuid == pGuid then return false end
     local classDisplay, classFile = UnitClass(unit)
     classFile = SafeString(classFile)
     if not classFile then return false end
@@ -1427,21 +1562,58 @@ local function FormatFactionTag(factionName, engFac, relation, colored)
     return table.concat(parts, colored and " |cff888888•|r " or ", ")
 end
 
+local function IsNameplateToken(unit)
+    return type(unit) == "string" and string.sub(unit, 1, 9) == "nameplate"
+end
+
+local function IsUnknownUnitName(name)
+    if not name or name == "" then return true end
+    if name == "Unknown" then return true end
+    if UNKNOWNOBJECT and name == UNKNOWNOBJECT then return true end
+    return false
+end
+
+local function HasOtherActiveSpottedPlate(lowerName, excludeUnit)
+    for tok, spottedLower in pairs(activeSpottedTokens) do
+        if tok ~= excludeUnit and spottedLower == lowerName then
+            if SafeBool(UnitExists(tok), nil) ~= false then
+                return true
+            else
+                activeSpottedTokens[tok] = nil
+                activeNameplates[tok] = nil
+            end
+        end
+    end
+    return false
+end
+
 local function CheckUnit(unit)
     if not MobSniperDB then return nil end
+    if not unit or IsSecret(unit) or type(unit) ~= "string" then return nil end
+    if unit == "player" then return nil end
     local hasWatch = #MobSniperDB.watchList > 0
     local hasPlayerFilter = NS.IsPlayerFilterActive()
     if not hasWatch and not hasPlayerFilter then return nil end
-    if not SafeUnitExists(unit) then return nil end
-    if SafeBool(UnitIsDead(unit), true) or SafeBool(UnitIsUnit(unit, "player"), true) then return nil end
+    if SafeBool(UnitExists(unit), nil) == false then return nil end
+    -- Fail open (false) when UnitIsDead or UnitIsUnit returns a secret value in WoW: Forever,
+    -- otherwise combat/instance secret booleans silently drop living watched mobs.
+    if SafeBool(UnitIsDead(unit), false) or SafeBool(UnitIsUnit(unit, "player"), false) then return nil end
 
     local fullName = GetBestUnitName(unit)
     local shortName = SafeString(UnitName(unit))
+    if IsUnknownUnitName(fullName) then fullName = nil end
+    if IsUnknownUnitName(shortName) then shortName = nil end
+    local realGuid = SafeString(UnitGUID(unit))
+    local guidNpcID = ExtractNPCIDFromGUID(realGuid)
+
     local matchedName, isPlayerMatch, pClassDisplay, pClassFile, pLevel
     if hasWatch and fullName and NS.IsWatchedMob(fullName) then
         matchedName = fullName
     elseif hasWatch and shortName and NS.IsWatchedMob(shortName) then
         matchedName = fullName or shortName
+    elseif hasWatch and guidNpcID and watchNPCIDLookup[guidNpcID] then
+        -- Catches newly spawned/streamed mobs whose UnitName is briefly "Unknown" on NAME_PLATE_UNIT_ADDED
+        matchedName = watchNPCIDLookup[guidNpcID]
     elseif hasPlayerFilter then
         local candName = fullName or shortName
         if candName and not NS.IsPlayerIgnored(candName) then
@@ -1460,8 +1632,7 @@ local function CheckUnit(unit)
         pFaction, pEngFac, pRelation = GetPlayerFactionInfo(unit)
     end
 
-    local guid = SafeString(UnitGUID(unit)) or name
-    local npcID = (not isPlayerMatch) and (ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(name))) or nil
+    local npcID = (not isPlayerMatch) and (guidNpcID or (NS.DB and NS.DB.GetMobNPCID(name))) or nil
     local now = GetTime()
 
     local prevSpotted = NS.lastSpottedMob and NS.lastSpottedMob.name
@@ -1474,22 +1645,45 @@ local function CheckUnit(unit)
         NS.UpdateSecureButton()
     end
 
-    -- Local alert (single bell + button flash + on-screen banner) with per-mob cooldown
+    -- Local alert (single bell + button flash + on-screen banner) with per-mob cooldown.
     -- Note: SetRaidTarget and /ping are protected hardware-event actions in WoW: Forever,
     -- so Skull marking runs inside the secure click macro (/tm 8) and /ping runs via the player macro.
-    if not alertedGUIDs[guid] or (now - alertedGUIDs[guid]) > ALERT_COOLDOWN then
-        alertedGUIDs[guid] = now
+    local shouldAlert = false
+    local alertKey = realGuid
+    if realGuid then
+        shouldAlert = (not alertedGUIDs[realGuid]) or ((now - alertedGUIDs[realGuid]) > ALERT_COOLDOWN)
+    else
+        local lowerName = string.lower(name)
+        alertKey = "secret:" .. lowerName
+        local isPlate = IsNameplateToken(unit)
+        local alreadySamePlate = isPlate and (activeSpottedTokens[unit] == lowerName)
+        local lastAt = alertedGUIDs[alertKey]
+        if isPlate then
+            activeSpottedTokens[unit] = lowerName
+        end
+        if not alreadySamePlate then
+            if not lastAt then
+                shouldAlert = true
+            elseif not HasOtherActiveSpottedPlate(lowerName, isPlate and unit or nil) and (now - lastAt) > SECRET_ALERT_COOLDOWN then
+                shouldAlert = true
+            elseif (now - lastAt) > ALERT_COOLDOWN then
+                shouldAlert = true
+            end
+        end
+    end
+
+    if shouldAlert then
+        alertedGUIDs[alertKey] = now
         local uiMapID, px, py
         if NS.DB and NS.DB.GetPlayerMapCoords then
-            uiMapID, px, py = NS.DB.GetPlayerMapCoords()
+            local okC, m, x, y = pcall(NS.DB.GetPlayerMapCoords)
+            if okC then uiMapID, px, py = m, x, y end
         end
         NS.lastSpottedMob.uiMapID = uiMapID
         NS.lastSpottedMob.x = px
         NS.lastSpottedMob.y = py
-        NS.RecordRecentSnipe(name, { kind = "spotted", npcID = npcID, uiMapID = uiMapID, x = px, y = py })
-        if NS.Map and NS.Map.RefreshPins then
-            NS.Map.RefreshPins()
-        end
+
+        -- Fire audible & visual alerts before secondary history/map refreshes so no UI/map hook error can swallow an alert.
         if MobSniperDB.soundAlert then
             PlayBell()
         end
@@ -1505,10 +1699,14 @@ local function CheckUnit(unit)
             playerSubHint = string.format("%s%s|r%s |cffbbbbbb• Click SNIPE|r", cHex, detailStr, (facColored ~= "") and (" |cff888888•|r " .. facColored) or "")
         end
         if NS.FlashTargetButton then
-            NS.FlashTargetButton(name, npcID, unit)
+            pcall(NS.FlashTargetButton, name, npcID, unit)
         end
         if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
-            NS.ShowAlertBanner(name, npcID, unit, false, playerSubHint, pClassFile)
+            pcall(NS.ShowAlertBanner, name, npcID, unit, false, playerSubHint, pClassFile)
+        end
+        pcall(NS.RecordRecentSnipe, name, { kind = "spotted", npcID = npcID, uiMapID = uiMapID, x = px, y = py })
+        if NS.Map and NS.Map.RefreshPins then
+            pcall(NS.Map.RefreshPins)
         end
     end
 
@@ -1711,9 +1909,12 @@ local function IsUnitLikeTooltip()
     -- Fading unit/corpse tooltips retain "Level XX", "Corpse", etc. on line 2/3 even after mouseover clears
     for i = 2, 3 do
         local fs = _G["GameTooltipTextLeft" .. i]
-        local txt = fs and SafeString(fs:GetText())
-        if txt and (txt:find("Level ", 1, true) or txt:find("Corpse", 1, true) or txt:find("Boss", 1, true)) then
-            return true
+        if fs and fs.GetText then
+            local okT, raw = pcall(fs.GetText, fs)
+            local txt = okT and SafeString(raw) or nil
+            if txt and (txt:find("Level ", 1, true) or txt:find("Corpse", 1, true) or txt:find("Boss", 1, true)) then
+                return true
+            end
         end
     end
     return false
@@ -1725,12 +1926,20 @@ function NS.CheckWorldTooltipObject()
     -- Skip units & fading unit/corpse tooltips (mobs are handled by CheckUnit)
     if SafeUnitExists("mouseover") or IsUnitLikeTooltip() then return end
     -- Only inspect world-space tooltips (ignore hovers over addon/UI buttons)
-    local owner = GameTooltip.GetOwner and GameTooltip:GetOwner()
+    local okO, owner = false, nil
+    if GameTooltip.GetOwner then
+        okO, owner = pcall(GameTooltip.GetOwner, GameTooltip)
+    end
+    if not okO then return end
     if owner and owner ~= UIParent and owner ~= WorldFrame then
         return
     end
 
-    local line1 = GameTooltipTextLeft1 and SafeString(GameTooltipTextLeft1:GetText())
+    local line1 = nil
+    if GameTooltipTextLeft1 and GameTooltipTextLeft1.GetText then
+        local okL, raw = pcall(GameTooltipTextLeft1.GetText, GameTooltipTextLeft1)
+        if okL then line1 = SafeString(raw) end
+    end
     local clean = StripColorCodes(line1)
     if not clean or not NS.IsWatchedMob(clean) then return end
 
@@ -1747,11 +1956,51 @@ local function HookGroundTooltipRadar()
     if tooltipRadarHooked or not GameTooltip or not GameTooltip.HookScript then return end
     tooltipRadarHooked = true
     GameTooltip:HookScript("OnShow", function()
-        NS.CheckWorldTooltipObject()
+        pcall(NS.CheckWorldTooltipObject)
     end)
 end
 
--- Periodically scans all visible nameplates, mouseover, target, focus, group targets, and world tooltip objects
+local function GetPlateUnitToken(plate)
+    if not plate then return nil end
+    if plate.IsForbidden then
+        local okF, isForb = pcall(plate.IsForbidden, plate)
+        if not okF or isForb then return nil end
+    end
+    local okT, tok = pcall(function()
+        if plate.namePlateUnitToken ~= nil then
+            return plate.namePlateUnitToken
+        end
+        local uf = plate.UnitFrame
+        if uf then
+            if uf.IsForbidden then
+                local okUF, ufForb = pcall(uf.IsForbidden, uf)
+                if not okUF or ufForb then return nil end
+            end
+            return uf.unit or uf.displayedUnit
+        end
+        return nil
+    end)
+    if not okT then return nil end
+    return SafeString(tok)
+end
+
+local function SeedActiveNameplates()
+    if not (C_NamePlate and C_NamePlate.GetNamePlates) then return end
+    local okP, plates = pcall(C_NamePlate.GetNamePlates, false)
+    if not okP or type(plates) ~= "table" then
+        okP, plates = pcall(C_NamePlate.GetNamePlates)
+    end
+    if okP and type(plates) == "table" then
+        for i = 1, #plates do
+            local unitToken = GetPlateUnitToken(plates[i])
+            if unitToken then
+                activeNameplates[unitToken] = true
+            end
+        end
+    end
+end
+
+-- Periodically scans all visible nameplates, mouseover, target, focus, soft targets, group targets, and world tooltip objects
 function NS.ScanNearbyUnits()
     if not MobSniperDB or not MobSniperDB.autoScan then return end
     if #MobSniperDB.watchList == 0 and not NS.IsPlayerFilterActive() then
@@ -1765,15 +2014,15 @@ function NS.ScanNearbyUnits()
         return
     end
 
-    -- Check world tooltip for hovered ground objects / caches / herbs / ore veins
-    NS.CheckWorldTooltipObject()
+    -- Check world tooltip for hovered ground objects / caches / herbs / ore veins (isolated so tooltip quirks never abort unit scan)
+    pcall(NS.CheckWorldTooltipObject)
 
     local foundName, foundIsPlayer = nil, false
     local nearbyPlayers = {}
     local seenPlayer = {}
     local function ScanToken(unitToken)
-        local n, isP, sName = CheckUnit(unitToken)
-        if not n then return end
+        local ok, n, isP, sName = pcall(CheckUnit, unitToken)
+        if not ok or not n then return end
         if not foundName then
             foundName = n
             foundIsPlayer = isP and true or false
@@ -1793,27 +2042,33 @@ function NS.ScanNearbyUnits()
     ScanToken("targettarget")
     ScanToken("focustarget")
     ScanToken("softinteract")
+    ScanToken("softenemy")
+    ScanToken("softfriend")
+    if SafeUnitExists("pet") then
+        ScanToken("pettarget")
+    end
 
+    -- 1. Seed any pre-existing non-forbidden nameplates (e.g. already on screen before /reload)
+    SeedActiveNameplates()
+
+    -- 2. Scan all event-tracked active nameplate tokens (works past nameplate40, works with forbidden plates & custom plate addons)
     local checkedPlates = {}
-    if C_NamePlate and C_NamePlate.GetNamePlates then
-        local okP, plates = pcall(C_NamePlate.GetNamePlates, true)
-        if not okP or type(plates) ~= "table" then
-            plates = C_NamePlate.GetNamePlates()
-        end
-        if type(plates) == "table" then
-            for i = 1, #plates do
-                local plate = plates[i]
-                local unitToken = SafeString(plate and (plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit)))
-                if unitToken and not checkedPlates[unitToken] then
-                    checkedPlates[unitToken] = true
-                    ScanToken(unitToken)
-                end
-            end
+    for unitToken in pairs(activeNameplates) do
+        if SafeBool(UnitExists(unitToken), nil) == false then
+            activeNameplates[unitToken] = nil
+            activeSpottedTokens[unitToken] = nil
+        else
+            checkedPlates[unitToken] = true
+            ScanToken(unitToken)
         end
     end
+
+    -- 3. Fallback sweep for nameplate1..40 in case a nameplate existed before event registration
     for i = 1, 40 do
         local unit = "nameplate" .. i
-        if not checkedPlates[unit] and SafeUnitExists(unit) then
+        if not checkedPlates[unit] and SafeBool(UnitExists(unit), nil) ~= false then
+            activeNameplates[unit] = true
+            checkedPlates[unit] = true
             ScanToken(unit)
         end
     end
@@ -1825,6 +2080,7 @@ function NS.ScanNearbyUnits()
     elseif IsInGroup() then
         for i = 1, 4 do
             ScanToken("party" .. i .. "target")
+            ScanToken("party" .. i .. "pettarget")
         end
     end
 
@@ -1852,6 +2108,10 @@ function NS.RestartScanner()
         scanTicker = nil
     end
     if MobSniperDB.autoScan and C_Timer and C_Timer.NewTicker then
+        if NS.HasTargetableWatchedMob() or NS.IsPlayerFilterActive() then
+            NS.BoostNameplateDistance()
+            WarnMobNameplatesIfNeeded()
+        end
         local interval = tonumber(MobSniperDB.scanInterval) or 0.5
         if interval < 0.2 then interval = 0.2 end
         scanTicker = C_Timer.NewTicker(interval, NS.ScanNearbyUnits)
@@ -1862,21 +2122,30 @@ end
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
+eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 eventFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+eventFrame:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
+eventFrame:RegisterEvent("UNIT_NAME_UPDATE")
+eventFrame:RegisterEvent("UNIT_TARGET")
 eventFrame:RegisterEvent("QUEST_LOG_UPDATE")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("CVAR_UPDATE")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
+pcall(eventFrame.RegisterEvent, eventFrame, "FORBIDDEN_NAME_PLATE_UNIT_ADDED")
+pcall(eventFrame.RegisterEvent, eventFrame, "FORBIDDEN_NAME_PLATE_UNIT_REMOVED")
 pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_INTERACT_CHANGED")
+pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_ENEMY_CHANGED")
+pcall(eventFrame.RegisterEvent, eventFrame, "PLAYER_SOFT_FRIEND_CHANGED")
 pcall(eventFrame.RegisterEvent, eventFrame, "USER_WAYPOINT_UPDATED")
 
 local questSyncTimer = nil
 function NS.OnSpawnNameIndexReady()
     if not MobSniperDB or #NS.GetWatchList() == 0 then return end
+    RebuildLookup()
     if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
     if NS.RefreshSideMap then NS.RefreshSideMap() end
@@ -1907,6 +2176,27 @@ local function ScheduleQuestProgressSync(delay)
     else
         BroadcastQuestProgress()
     end
+end
+
+local function HandleLiveUnitEvent(unitToken)
+    if not unitToken or IsSecret(unitToken) then return false end
+    local ok, n, isP, sName = pcall(CheckUnit, unitToken)
+    if not ok or not n then return false end
+    NS.currentNearbyMob = n
+    NS.currentNearbyIsPlayer = isP and true or false
+    if isP then
+        local low = string.lower(n)
+        local exists = false
+        for _, p in ipairs(NS.currentNearbyPlayers) do
+            if p.name and string.lower(p.name) == low then exists = true; break end
+        end
+        if not exists then
+            table.insert(NS.currentNearbyPlayers, 1, { name = n, shortName = sName })
+        end
+    end
+    NS.UpdateSecureButton()
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    return true
 end
 
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
@@ -1969,8 +2259,10 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if MobSniperDB.objectGlow then
             NS.ApplyObjectGlowCVars(true, true)
         end
-        if NS.IsPlayerFilterActive and NS.IsPlayerFilterActive() then
+        SeedActiveNameplates()
+        if MobSniperDB.autoScan and (NS.HasTargetableWatchedMob() or (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive())) then
             NS.BoostNameplateDistance()
+            WarnMobNameplatesIfNeeded()
         end
         if NS.Map and NS.Map.Init then
             NS.Map.Init()
@@ -1980,6 +2272,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if C_Timer and C_Timer.After then
             C_Timer.After(0.6, function()
                 if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+                if NS.ScanNearbyUnits then NS.ScanNearbyUnits() end
             end)
             local function WarmAfterLogin(attempt)
                 local ready = NS.DB and NS.DB.HasQuestie and NS.DB.HasQuestie()
@@ -1987,6 +2280,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
                     if #NS.GetWatchList() > 0 and NS.DB and NS.DB.WarmSpawnNameIndexes then
                         NS.DB.WarmSpawnNameIndexes()
                     end
+                    RebuildLookup()
                     if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
                     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
                     if NS.Map and NS.Map.RefreshPins then NS.Map.RefreshPins() end
@@ -2000,6 +2294,23 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         end
         local qStatus = NS.DB.HasQuestie() and "|cff00ff00Questie DB linked|r" or "|cffffaa00Quest Log + Manual mode|r"
         Print("Loaded for WoW: Forever (" .. qStatus .. "). Type |cffffd100/mobsniper|r or |cffffd100/ms|r to open.")
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        for u in pairs(activeNameplates) do
+            if SafeBool(UnitExists(u), nil) == false then
+                activeNameplates[u] = nil
+                activeSpottedTokens[u] = nil
+            end
+        end
+        SeedActiveNameplates()
+        if MobSniperDB and MobSniperDB.autoScan and (NS.HasTargetableWatchedMob() or (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive())) then
+            NS.BoostNameplateDistance()
+        end
+        if NS.ScanNearbyUnits then
+            NS.ScanNearbyUnits()
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.5, NS.ScanNearbyUnits)
+            end
+        end
     elseif event == "PLAYER_REGEN_ENABLED" then
         if pendingMacroUpdate then
             NS.UpdateSecureButton()
@@ -2007,29 +2318,50 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if pendingClickRegUpdate then
             NS.UpdateButtonClickRegistration()
         end
-    elseif event == "PLAYER_TARGET_CHANGED" or event == "UPDATE_MOUSEOVER_UNIT" or event == "NAME_PLATE_UNIT_ADDED" or event == "PLAYER_SOFT_INTERACT_CHANGED" then
+        if pendingNameplateBoost then
+            NS.BoostNameplateDistance()
+        end
+    elseif event == "NAME_PLATE_UNIT_ADDED" or event == "FORBIDDEN_NAME_PLATE_UNIT_ADDED" then
+        local unitToken = SafeString(arg1)
+        if unitToken then
+            activeNameplates[unitToken] = true
+            if not MobSniperDB or MobSniperDB.autoScan ~= false then
+                HandleLiveUnitEvent(unitToken)
+            end
+        end
+    elseif event == "NAME_PLATE_UNIT_REMOVED" or event == "FORBIDDEN_NAME_PLATE_UNIT_REMOVED" then
+        local unitToken = SafeString(arg1)
+        if unitToken then
+            activeNameplates[unitToken] = nil
+            activeSpottedTokens[unitToken] = nil
+        end
+    elseif event == "UNIT_NAME_UPDATE" then
+        local unitToken = SafeString(arg1)
+        if unitToken and (not MobSniperDB or MobSniperDB.autoScan ~= false) then
+            local isPlate = IsNameplateToken(unitToken)
+            if isPlate then
+                activeNameplates[unitToken] = true
+            end
+            if isPlate or activeNameplates[unitToken] or unitToken == "target" or unitToken == "mouseover" or unitToken == "focus" or unitToken == "softenemy" or unitToken == "softfriend" or unitToken == "softinteract" then
+                HandleLiveUnitEvent(unitToken)
+            end
+        end
+    elseif event == "UNIT_TARGET" then
+        local src = SafeString(arg1)
+        if src and (not MobSniperDB or MobSniperDB.autoScan ~= false) then
+            if src == "pet" or src == "target" or src == "focus" or string.sub(src, 1, 5) == "party" or string.sub(src, 1, 4) == "raid" then
+                HandleLiveUnitEvent(src .. "target")
+            end
+        end
+    elseif event == "PLAYER_TARGET_CHANGED" or event == "UPDATE_MOUSEOVER_UNIT" or event == "PLAYER_SOFT_INTERACT_CHANGED" or event == "PLAYER_SOFT_ENEMY_CHANGED" or event == "PLAYER_SOFT_FRIEND_CHANGED" then
         local unitToken = (event == "PLAYER_TARGET_CHANGED" and "target")
             or (event == "UPDATE_MOUSEOVER_UNIT" and "mouseover")
-            or (event == "NAME_PLATE_UNIT_ADDED" and arg1)
+            or (event == "PLAYER_SOFT_ENEMY_CHANGED" and "softenemy")
+            or (event == "PLAYER_SOFT_FRIEND_CHANGED" and "softfriend")
             or "softinteract"
-        local n, isP, sName = CheckUnit(unitToken)
-        if n then
-            NS.currentNearbyMob = n
-            NS.currentNearbyIsPlayer = isP and true or false
-            if isP then
-                local low = string.lower(n)
-                local exists = false
-                for _, p in ipairs(NS.currentNearbyPlayers) do
-                    if p.name and string.lower(p.name) == low then exists = true; break end
-                end
-                if not exists then
-                    table.insert(NS.currentNearbyPlayers, 1, { name = n, shortName = sName })
-                end
-            end
-            NS.UpdateSecureButton()
-            if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
-        elseif event == "PLAYER_SOFT_INTERACT_CHANGED" then
-            NS.CheckWorldTooltipObject()
+        local matched = HandleLiveUnitEvent(unitToken)
+        if not matched and event == "PLAYER_SOFT_INTERACT_CHANGED" then
+            pcall(NS.CheckWorldTooltipObject)
         end
     elseif event == "ZONE_CHANGED_NEW_AREA" then
         if NS.Map and NS.Map.RefreshPins then
@@ -2065,7 +2397,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         end
     elseif event == "CVAR_UPDATE" and arg1 == "ActionButtonUseKeyDown" then
         NS.UpdateButtonClickRegistration()
-    elseif event == "CVAR_UPDATE" and arg1 == "nameplateShowFriends" then
+    elseif event == "CVAR_UPDATE" and (arg1 == "nameplateShowFriends" or arg1 == "nameplateShowEnemies" or arg1 == "nameplateShowAll" or arg1 == "nameplateShowEnemyMinus" or arg1 == "nameplateMaxDistance") then
+        if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
         if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
         if NS.RefreshPlayerFilterUI then NS.RefreshPlayerFilterUI() end
     end
@@ -2131,8 +2464,21 @@ SlashCmdList["MOBSNIPER"] = function(msg)
                 NS.Map.OpenWorldMapToMob(list and list[1] or nil)
             end
         end
+    elseif cmd == "plates" then
+        NS.EnableOptimalMobNameplates()
     elseif cmd == "debug" then
         local m = NS.targetBtn and NS.targetBtn:GetAttribute("macrotext1") or ""
+        local plateCount, npcIDCount = 0, 0
+        for _ in pairs(activeNameplates) do plateCount = plateCount + 1 end
+        for _ in pairs(watchNPCIDLookup) do npcIDCount = npcIDCount + 1 end
+        Print(string.format(
+            "autoScan=%s, ticker=%s, activePlates=%d, watchNPCIDs=%d, plates(enemies=%s all=%s minus=%s friends=%s dist=%s), soft(enemy=%s interact=%s)",
+            tostring(MobSniperDB.autoScan), tostring(scanTicker ~= nil), plateCount, npcIDCount,
+            tostring(SafeGetCVar("nameplateShowEnemies")), tostring(SafeGetCVar("nameplateShowAll")),
+            tostring(SafeGetCVar("nameplateShowEnemyMinus")), tostring(SafeGetCVar("nameplateShowFriends")),
+            tostring(SafeGetCVar("nameplateMaxDistance")),
+            tostring(SafeGetCVar("SoftTargetEnemy")), tostring(SafeGetCVar("SoftTargetInteract"))
+        ))
         Print("partyPing=" .. tostring(MobSniperDB.partyPing) .. ", autoSkull=" .. tostring(MobSniperDB.autoSkull) .. ", len=" .. #m .. "/" .. MAX_MACRO_LEN .. ", /tm=" .. tostring(SLASH_TARGET_MARKER1 ~= nil))
         Print("macrotext1:\n" .. (m ~= "" and m or "<nil>"))
     else

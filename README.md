@@ -55,6 +55,7 @@ Get instant on-screen `FOUND:` alerts with clickable 3D portraits on the floatin
 - `/ms pin [name]` — Drop a native 3D SuperTrack waypoint to the nearest spawn
 - `/ms map [name]` — Open & zoom the World Map (or glide OpenMap) straight to the target
 - `/ms banner` — Toggle the on-screen `FOUND:` alert popup
+- `/ms plates` — Enable optimal mob-scanning nameplates (`Enemies ON`, `Always Show ON`, `Minor ON`, `45 yd max`)
 - `/ms show` / `/ms hide` / `/ms reset` — Show, hide, or reset floating bar position
 
 ## Tip for Best Scanning
