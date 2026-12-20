@@ -343,8 +343,8 @@ local function GetNativeEncounterPins(uiMapID)
             end
             if type(EJ_GetCreatureInfo) == "function" then
                 for ci = 1, 8 do
-                    local _, cName = pcall(EJ_GetCreatureInfo, ci, eid)
-                    if type(cName) ~= "string" or cName == "" or (issecretvalue and issecretvalue(cName)) then break end
+                    local okC, _, cName = pcall(EJ_GetCreatureInfo, ci, eid)
+                    if not okC or (issecretvalue and issecretvalue(cName)) or type(cName) ~= "string" or cName == "" then break end
                     byName[string.lower(cName)] = byName[string.lower(cName)] or { uiMapID = uiMapID, x = x, y = y, name = cName }
                 end
             end

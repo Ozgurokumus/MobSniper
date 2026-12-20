@@ -357,7 +357,7 @@ local function ApplyPortraitModel(model, fallbackTex, npcID, unit, zoom, camScal
 
     local function checkLoaded()
         local okId, fileID = pcall(model.GetModelFileID, model)
-        if okId and type(fileID) == "number" and fileID > 0 then
+        if okId and not (issecretvalue and issecretvalue(fileID)) and type(fileID) == "number" and fileID > 0 then
             model._msLoaded = true
             ApplyModelCamera(model)
             if fallbackTex then fallbackTex:Hide() end
@@ -374,7 +374,8 @@ local function ApplyPortraitModel(model, fallbackTex, npcID, unit, zoom, camScal
         if hasUnit and NS.SafeUnitExists and NS.SafeUnitExists(unit)
             and not (NS.IsUnitIdentitySecret and NS.IsUnitIdentitySecret(unit)) then
             ok = pcall(model.SetUnit, model, unit)
-        elseif hasNPC then
+        end
+        if not ok and hasNPC then
             ok = pcall(model.SetCreature, model, npcID)
         end
         if ok then
@@ -2078,7 +2079,7 @@ local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
                 LoadPreset(false)
                 currentMode = "PLAYERS"
                 UpdateTabVisuals()
-                RunSearch()
+                if NS.RefreshCurrentView then NS.RefreshCurrentView() end
             end)
             row.clickArea:SetScript("OnEnter", function()
                 row:SetBackdropColor(BG_ROW_HL[1], BG_ROW_HL[2], BG_ROW_HL[3], BG_ROW_HL[4])
@@ -2103,21 +2104,12 @@ local function RenderResultRows(items, yOffset, headerIdx, subIdx, inset)
 
             local function RunFav()
                 currentMode = item.favMode or "ALL"
-                if playerFilterPanel and resultsScroll then
-        if currentMode == "PLAYERS" then
-            resultsScroll:Hide()
-            playerFilterPanel:Show()
-            if playerFilterPanel.Refresh then playerFilterPanel.Refresh() end
-            return
-        else
-            playerFilterPanel:Hide()
-            resultsScroll:Show()
-        end
-    end
-    if currentMode == "SAVED" then currentMode = "ALL" end
+                if currentMode == "SAVED" then currentMode = "ALL" end
                 UpdateTabVisuals()
-                searchBox:SetText(item.favQuery or "")
-                NS.RefreshCurrentView()
+                if currentMode ~= "PLAYERS" and searchBox then
+                    searchBox:SetText(item.favQuery or "")
+                end
+                if NS.RefreshCurrentView then NS.RefreshCurrentView() end
             end
             row.setBtn:SetScript("OnClick", RunFav)
             row.clickArea:SetScript("OnClick", RunFav)
@@ -3661,9 +3653,9 @@ local function CreateMainFrame()
         "Announce in Group Chat", "Click Snipe to call out a watched target in group chat. If the game blocks addon chat, press Enter to send the draft. During combat, use /ms announce to open a draft.")
     cbParty:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 2, 16)
 
-    local cbBtn = CreateOptionCheckbox(f, "Snipe Bar", "showButton", function(checked)
-        if NS.targetBtn then
-            if checked then NS.targetBtn:Show() else NS.targetBtn:Hide() end
+    local cbBtn = CreateOptionCheckbox(f, "Snipe Bar", "showButton", function()
+        if NS.UpdateButtonVisibility then
+            NS.UpdateButtonVisibility()
         end
     end, "Floating Snipe Bar", "Shows or hides the movable floating SNIPE target bar on your screen.")
     cbBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16 + COL_W * 3, 16)
@@ -3946,9 +3938,10 @@ end
 
 function NS.OpenForQuest(questID, questTitle)
     if not mainFrame then return end
-    local title = questTitle
+    local title = SafeMenuString(questTitle)
     if (not title or title == "") and questID and C_QuestLog and C_QuestLog.GetTitleForQuestID then
-        title = C_QuestLog.GetTitleForQuestID(questID)
+        local okT, rawTitle = pcall(C_QuestLog.GetTitleForQuestID, questID)
+        if okT then title = SafeMenuString(rawTitle) end
     end
     currentMode = "ACTIVE"
     UpdateTabVisuals()

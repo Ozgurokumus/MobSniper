@@ -4,7 +4,7 @@ BINDING_HEADER_MOBSNIPER = "MobSniper"
 _G["BINDING_NAME_CLICK MobSniperTargetBtn:LeftButton"] = "Target Watched Mob"
 
 local DEFAULTS = {
-    dbVersion = 4,
+    dbVersion = 5,
     watchList = {},       -- ordered array of mob / ground object / location names
     watchedObjects = {},  -- [lowerName] = true for ground objects (excluded from /tar macro)
     watchedTargets = {},  -- [lowerName] = { isObject?, isSpot?, spotKey?, questID?, npcID?, objectID?, objectIDs?, exactObject? }
@@ -19,7 +19,7 @@ local DEFAULTS = {
     showBanner = true,    -- show green on-screen FOUND alert banner when a watched target is spotted
     soundAlert = true,
     autoSkull = true,
-    partyAnnounce = false,
+    partyAnnounce = true,
     partyPing = true,
     partyBell = true,
     skipDead = true,
@@ -104,7 +104,9 @@ local syncedGUIDs = {}
 local alertedObjectSpots = {}
 local pendingMacroUpdate = false
 local pendingClickRegUpdate = false
+local pendingVisibilityUpdate = false
 local pendingNameplateBoost = false
+local pendingObjectGlowApply = nil
 local scanTicker = nil
 local pendingCallout
 local unreadableCalloutAt
@@ -192,6 +194,10 @@ local function InitDB()
         if MobSniperDB.objectGlow == nil then MobSniperDB.objectGlow = true end
         MobSniperDB.dbVersion = 4
     end
+    if (MobSniperDB.dbVersion or 4) < 5 then
+        MobSniperDB.partyAnnounce = true
+        MobSniperDB.dbVersion = 5
+    end
     if type(MobSniperDB.npcIDs) ~= "table" then
         MobSniperDB.npcIDs = {}
     end
@@ -232,6 +238,14 @@ end
 
 function NS.ApplyObjectGlowCVars(enable, silent)
     if not MobSniperDB then return end
+    if InCombatLockdown and InCombatLockdown() then
+        pendingObjectGlowApply = enable and true or false
+        if not silent then
+            Print("Object Glow change queued — will apply as soon as you leave combat.")
+        end
+        return
+    end
+    pendingObjectGlowApply = nil
     if enable then
         if type(MobSniperDB.savedCVars) ~= "table" then
             local saved = {}
@@ -929,6 +943,21 @@ function NS.UpdateButtonClickRegistration()
     end
     pendingClickRegUpdate = false
     btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+end
+
+function NS.UpdateButtonVisibility()
+    local btn = NS.targetBtn
+    if not btn or not MobSniperDB then return end
+    if InCombatLockdown and InCombatLockdown() then
+        pendingVisibilityUpdate = true
+        return
+    end
+    pendingVisibilityUpdate = false
+    if MobSniperDB.showButton then
+        btn:Show()
+    else
+        btn:Hide()
+    end
 end
 
 local function NotifyWatchListChanged()
@@ -1728,22 +1757,42 @@ local function CheckUnit(unit)
     return name, isPlayerMatch, shortName
 end
 
+local function GetSingleTargetableWatchedMob()
+    local singleMob = nil
+    for _, m in ipairs((MobSniperDB and MobSniperDB.watchList) or {}) do
+        if not NS.IsObjectTarget(m) and not NS.IsLocationSpot(m) then
+            if singleMob then return nil end
+            singleMob = m
+        end
+    end
+    return singleMob
+end
+
 local function GetWatchedTargetName()
     local fullName = GetBestUnitName("target")
     local rawName = UnitName("target")
     local shortName = SafeString(rawName)
+    if IsUnknownUnitName(fullName) then fullName = nil end
+    if IsUnknownUnitName(shortName) then shortName = nil end
     if fullName and NS.IsWatchedMob(fullName) then
         return fullName
     elseif shortName and NS.IsWatchedMob(shortName) then
         return fullName or shortName
     end
-    local okP, cDisp, _, lvl = MatchesPlayerFilter("target")
-    if okP and (fullName or shortName) then
-        local lvlTxt = (lvl == -1) and "??" or tostring(lvl or "?")
-        local pFac, pEng, pRel = GetPlayerFactionInfo("target")
-        local facPlain = FormatFactionTag(pFac, pEng, pRel, false)
-        local facPart = (facPlain ~= "") and (", " .. facPlain) or ""
-        return string.format("%s (Lv %s %s%s)", fullName or shortName, lvlTxt, cDisp or "Player", facPart)
+    local guidNpcID = ExtractNPCIDFromGUID(SafeString(UnitGUID("target")))
+    if guidNpcID and watchNPCIDLookup[guidNpcID] then
+        return watchNPCIDLookup[guidNpcID]
+    end
+    local candName = fullName or shortName
+    if candName and not NS.IsPlayerIgnored(candName) then
+        local okP, cDisp, _, lvl = MatchesPlayerFilter("target")
+        if okP then
+            local lvlTxt = (lvl == -1) and "??" or tostring(lvl or "?")
+            local pFac, pEng, pRel = GetPlayerFactionInfo("target")
+            local facPlain = FormatFactionTag(pFac, pEng, pRel, false)
+            local facPart = (facPlain ~= "") and (", " .. facPlain) or ""
+            return string.format("%s (Lv %s %s%s)", candName, lvlTxt, cDisp or "Player", facPart)
+        end
     end
     return nil, IsSecret(rawName)
 end
@@ -1751,7 +1800,8 @@ end
 local function BuildCallout(name)
     local _, cx, cy
     if NS.DB and NS.DB.GetPlayerMapCoords then
-        _, cx, cy = NS.DB.GetPlayerMapCoords()
+        local okC, _, x, y = pcall(NS.DB.GetPlayerMapCoords)
+        if okC then cx, cy = x, y end
     end
     local coordStr = (cx and cy) and string.format(" (%.1f, %.1f)", cx, cy) or ""
     return string.format("[MobSniper] {rt8} %s%s", tostring(name or ""), coordStr)
@@ -1770,15 +1820,13 @@ function NS.OnSnipePingClick()
     if exists then name, restrictedName = GetWatchedTargetName() end
     if not name and (exists == nil or restrictedName) then
         -- Inside instances, Blizzard can hide UnitName("target") even out of combat.
-        -- If there is a single targetable mob on the Watch List, use it cleanly.
-        local singleMob = nil
-        for _, m in ipairs(MobSniperDB.watchList or {}) do
-            if not NS.IsObjectTarget(m) and not NS.IsLocationSpot(m) then
-                if singleMob then singleMob = false; break else singleMob = m end
-            end
-        end
-        if singleMob and singleMob ~= false then
-            name = singleMob
+        -- Prefer a single targetable watched mob, or the live nearby mob prioritized by BuildMacroText().
+        name = GetSingleTargetableWatchedMob()
+        if not name and NS.currentNearbyMob and not NS.currentNearbyIsPlayer
+            and NS.IsWatchedMob(NS.currentNearbyMob)
+            and not NS.IsObjectTarget(NS.currentNearbyMob)
+            and not NS.IsLocationSpot(NS.currentNearbyMob) then
+            name = NS.currentNearbyMob
         end
     end
     if not name then
@@ -1826,8 +1874,12 @@ local function DraftGroupCallout(name)
         local target = GetWatchedTargetName()
         if target then msg = BuildCallout(target) end
     end
-    if not msg and MobSniperDB and type(MobSniperDB.watchList) == "table" and #MobSniperDB.watchList == 1 then
-        msg = BuildCallout(MobSniperDB.watchList[1])
+    if not msg then
+        local fallbackName = GetSingleTargetableWatchedMob()
+            or (NS.currentNearbyMob and not NS.IsObjectTarget(NS.currentNearbyMob) and not NS.IsLocationSpot(NS.currentNearbyMob) and NS.currentNearbyMob)
+        if fallbackName then
+            msg = BuildCallout(fallbackName)
+        end
     end
     if not msg then
         Print("Use /ms announce <target name> to draft a callout.")
@@ -2225,26 +2277,28 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         local msg = SafeString(arg2)
         local sender = SafeString(arg4)
         local myName = SafeString(UnitName("player"))
+        local myFullName = GetBestUnitName("player")
         local shortSender = sender and sender:match("^([^%-]+)") or sender
-        if not msg or (myName and shortSender == myName) then return end
+        if not msg or not shortSender then return end
+        if (myName and shortSender == myName) or (myFullName and shortSender == myFullName) then return end
         local kind, mobName, guid = strsplit("|", msg or "")
         if kind == "MARK" and mobName and mobName ~= "" then
-            local key = guid or mobName
+            local key = (guid and guid ~= "") and guid or mobName
             local now = GetTime()
             if not alertedGUIDs[key] or (now - alertedGUIDs[key]) > ALERT_COOLDOWN then
                 alertedGUIDs[key] = now
                 local npcID = ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(mobName))
                 NS.lastSpottedMob = { name = mobName, time = now, source = shortSender, npcID = npcID }
-                NS.RecordRecentSnipe(mobName, { kind = "spotted", npcID = npcID, source = shortSender })
                 if MobSniperDB.soundAlert then
                     PlayBell()
                 end
                 if NS.FlashTargetButton then
-                    NS.FlashTargetButton(mobName, npcID, nil)
+                    pcall(NS.FlashTargetButton, mobName, npcID, nil)
                 end
                 if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
-                    NS.ShowAlertBanner(mobName .. " (" .. (shortSender or "Party") .. ")", npcID, nil)
+                    pcall(NS.ShowAlertBanner, mobName .. " (" .. (shortSender or "Party") .. ")", npcID, nil)
                 end
+                pcall(NS.RecordRecentSnipe, mobName, { kind = "spotted", npcID = npcID, source = shortSender })
             end
         elseif kind == "QP" and mobName and guid and NS.DB and NS.DB.RecordTeammateQuestProgress then
             local qid = tonumber(mobName)
@@ -2333,8 +2387,16 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         if pendingClickRegUpdate then
             NS.UpdateButtonClickRegistration()
         end
+        if pendingVisibilityUpdate then
+            NS.UpdateButtonVisibility()
+        end
         if pendingNameplateBoost then
             NS.BoostNameplateDistance()
+        end
+        if pendingObjectGlowApply ~= nil then
+            local wantGlow = pendingObjectGlowApply
+            pendingObjectGlowApply = nil
+            NS.ApplyObjectGlowCVars(wantGlow, true)
         end
     elseif event == "NAME_PLATE_UNIT_ADDED" or event == "FORBIDDEN_NAME_PLATE_UNIT_ADDED" then
         local unitToken = SafeString(arg1)
@@ -2439,10 +2501,12 @@ SlashCmdList["MOBSNIPER"] = function(msg)
         NS.ClearWatchList()
     elseif cmd == "show" then
         MobSniperDB.showButton = true
-        if NS.targetBtn then NS.targetBtn:Show() end
+        NS.UpdateButtonVisibility()
+        if NS.RefreshOptionCheckboxes then NS.RefreshOptionCheckboxes() end
     elseif cmd == "hide" then
         MobSniperDB.showButton = false
-        if NS.targetBtn then NS.targetBtn:Hide() end
+        NS.UpdateButtonVisibility()
+        if NS.RefreshOptionCheckboxes then NS.RefreshOptionCheckboxes() end
     elseif cmd == "banner" then
         MobSniperDB.showBanner = not (MobSniperDB.showBanner ~= false)
         if NS.RefreshOptionCheckboxes then NS.RefreshOptionCheckboxes() end

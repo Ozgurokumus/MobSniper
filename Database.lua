@@ -1239,6 +1239,7 @@ local function IsHostileOrNeutralToPlayer(friendlyToFaction)
         return false
     end
     local pFaction = UnitFactionGroup and UnitFactionGroup("player")
+    if issecretvalue and issecretvalue(pFaction) then pFaction = nil end
     if pFaction == "Alliance" and friendlyToFaction == "A" then
         return false
     end
@@ -2486,32 +2487,39 @@ local function GetClassColorHex(classToken)
 end
 
 local function GetCurrentGroupMembers()
-    local members = {} -- [shortName] = colorHex
+    local members = {} -- [name] = colorHex (stores both first name and Forever full name)
     if not (IsInGroup and IsInGroup()) then return members end
 
     local myName = UnitName and UnitName("player")
+    if issecretvalue and issecretvalue(myName) then myName = nil end
     if type(myName) == "string" then
         myName = myName:match("^([^%-]+)") or myName
     else
         myName = nil
     end
+    local myFullName = NS.GetBestUnitName and NS.GetBestUnitName("player") or nil
 
     local function addUnit(u)
-        if UnitExists and UnitExists(u) then
-            local okN, n = pcall(UnitName, u)
-            if okN and type(n) == "string" and n ~= "" then
-                local short = n:match("^([^%-]+)") or n
-                if short ~= myName then
-                    local color = "|cffaaccee"
-                    if UnitClass then
-                        local okC, _, token = pcall(UnitClass, u)
-                        if okC and token then
-                            color = GetClassColorHex(token) or color
-                        end
-                    end
-                    members[short] = color
-                end
+        if not UnitExists then return end
+        local okE, exists = pcall(UnitExists, u)
+        if not okE or (issecretvalue and issecretvalue(exists)) or not exists then return end
+        local okN, n = pcall(UnitName, u)
+        if not okN or (issecretvalue and issecretvalue(n)) or type(n) ~= "string" or n == "" then return end
+        local short = n:match("^([^%-]+)") or n
+        local full = NS.GetBestUnitName and NS.GetBestUnitName(u) or nil
+        if (myFullName and full and full == myFullName) or (myName and short == myName and (not full or full == myFullName)) then
+            return
+        end
+        local color = "|cffaaccee"
+        if UnitClass then
+            local okC, _, token = pcall(UnitClass, u)
+            if okC and token and not (issecretvalue and issecretvalue(token)) then
+                color = GetClassColorHex(token) or color
             end
+        end
+        members[short] = color
+        if full and full ~= "" and full ~= short then
+            members[full] = color
         end
     end
 
@@ -2716,6 +2724,7 @@ function DB.GetActiveQuestProgressForTarget(targetName, npcID, objectID, sources
     local inGroup = (IsInGroup and IsInGroup()) or false
     local groupMembers = inGroup and GetCurrentGroupMembers() or {}
     local myName = UnitName and UnitName("player")
+    if issecretvalue and issecretvalue(myName) then myName = nil end
     if type(myName) == "string" then myName = myName:match("^([^%-]+)") or myName else myName = nil end
     local myFullName = NS.GetBestUnitName and NS.GetBestUnitName("player") or nil
     local myFirst = myName and myName:match("^([^%s]+)") or nil
