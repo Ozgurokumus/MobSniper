@@ -345,6 +345,21 @@ end
 local function IsSecret(v)
     return issecretvalue ~= nil and issecretvalue(v)
 end
+NS.IsSecret = IsSecret
+
+local function IsUnitIdentitySecret(unit)
+    if not unit or IsSecret(unit) or type(unit) ~= "string" or unit == "" then
+        return true
+    end
+    if C_Secrets and C_Secrets.ShouldUnitIdentityBeSecret then
+        local ok, hidden = pcall(C_Secrets.ShouldUnitIdentityBeSecret, unit)
+        if not ok or IsSecret(hidden) or hidden == true then
+            return true
+        end
+    end
+    return false
+end
+NS.IsUnitIdentitySecret = IsUnitIdentitySecret
 
 local function SafeBool(v, defaultIfSecret)
     if IsSecret(v) then
@@ -1922,7 +1937,7 @@ end
 
 function NS.CheckWorldTooltipObject()
     if not MobSniperDB or not MobSniperDB.objectRadar or #MobSniperDB.watchList == 0 then return end
-    if not GameTooltip or not GameTooltip:IsShown() then return end
+    if not GameTooltip or (GameTooltip.IsForbidden and GameTooltip:IsForbidden()) or not GameTooltip:IsShown() then return end
     -- Skip units & fading unit/corpse tooltips (mobs are handled by CheckUnit)
     if SafeUnitExists("mouseover") or IsUnitLikeTooltip() then return end
     -- Only inspect world-space tooltips (ignore hovers over addon/UI buttons)
@@ -1930,7 +1945,7 @@ function NS.CheckWorldTooltipObject()
     if GameTooltip.GetOwner then
         okO, owner = pcall(GameTooltip.GetOwner, GameTooltip)
     end
-    if not okO then return end
+    if not okO or IsSecret(owner) then return end
     if owner and owner ~= UIParent and owner ~= WorldFrame then
         return
     end

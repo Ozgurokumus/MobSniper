@@ -330,6 +330,7 @@ local function ApplyPortraitModel(model, fallbackTex, npcID, unit, zoom, camScal
     zoom = (zoom ~= nil) and zoom or 0.70
 
     local hasUnit = NS.SafeUnitExists and NS.SafeUnitExists(unit)
+        and not (NS.IsUnitIdentitySecret and NS.IsUnitIdentitySecret(unit))
     local hasNPC = (type(npcID) == "number" and npcID > 0)
     if not hasUnit and not hasNPC then
         model._msLoadSeq = (model._msLoadSeq or 0) + 1
@@ -370,7 +371,8 @@ local function ApplyPortraitModel(model, fallbackTex, npcID, unit, zoom, camScal
         if isRetry and (model._msLoaded or checkLoaded()) then return end
         pcall(model.ClearModel, model)
         local ok = false
-        if hasUnit and NS.SafeUnitExists and NS.SafeUnitExists(unit) then
+        if hasUnit and NS.SafeUnitExists and NS.SafeUnitExists(unit)
+            and not (NS.IsUnitIdentitySecret and NS.IsUnitIdentitySecret(unit)) then
             ok = pcall(model.SetUnit, model, unit)
         elseif hasNPC then
             ok = pcall(model.SetCreature, model, npcID)
@@ -3786,39 +3788,158 @@ function NS.OpenTargetActions()
     ShowCopyName(name, true)
 end
 
+local function IsSecretVal(v)
+    return issecretvalue ~= nil and issecretvalue(v) or false
+end
+
+local function CanAccessTable(t)
+    if type(t) ~= "table" or IsSecretVal(t) then return false end
+    if issecrettable and issecrettable(t) then return false end
+    if canaccesstable and not canaccesstable(t) then return false end
+    return true
+end
+
+local function IsGamepadUIEnabled()
+    return InputUtil and InputUtil.IsGamepadUIEnabled and InputUtil.IsGamepadUIEnabled() and true or false
+end
+
+-- Never mutate Blizzard unit context menus inside combat, Gamepad UI, instances, or
+-- active addon-restriction states: Blizzard menus with secret title text (such as enemy
+-- NPCs in dungeons) crash LayoutFrame:Layout -> GetUnscaledFrameRect on secret frameLeft
+-- if tainted by injected menu descriptions.
+local MENU_RESTRICTION_KINDS = { "Combat", "Encounter", "ChallengeMode", "PvPMatch", "Map" }
+local function IsRestrictedUnitMenuContext()
+    if InCombatLockdown and InCombatLockdown() then return true end
+    if IsGamepadUIEnabled() then return true end
+    if IsInInstance then
+        local okI, inInstance, instanceType = pcall(IsInInstance)
+        if not okI or IsSecretVal(inInstance) or IsSecretVal(instanceType) then
+            return true
+        end
+        if inInstance and instanceType ~= "none" and instanceType ~= "neighborhood" and instanceType ~= "interior" then
+            return true
+        end
+    end
+    local restrictedActions = C_RestrictedActions
+    local restrictionTypes = Enum and Enum.AddOnRestrictionType
+    if restrictedActions and restrictionTypes then
+        local inactiveState = (Enum.AddOnRestrictionState and Enum.AddOnRestrictionState.Inactive) or 0
+        for _, kind in ipairs(MENU_RESTRICTION_KINDS) do
+            local rType = restrictionTypes[kind]
+            if rType ~= nil then
+                if restrictedActions.IsAddOnRestrictionActive then
+                    local okA, active = pcall(restrictedActions.IsAddOnRestrictionActive, rType)
+                    if not okA or IsSecretVal(active) or active == true then
+                        return true
+                    end
+                elseif restrictedActions.GetAddOnRestrictionState then
+                    local okS, state = pcall(restrictedActions.GetAddOnRestrictionState, rType)
+                    if not okS or IsSecretVal(state) or state ~= inactiveState then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function SafeMenuString(v)
-    if issecretvalue and issecretvalue(v) then return nil end
+    if IsSecretVal(v) then return nil end
     if type(v) == "string" and v ~= "" then return v end
     return nil
 end
 
+local function HasSecretContextData(contextData)
+    if contextData == nil then return false end
+    if not CanAccessTable(contextData) then return true end
+    if IsSecretVal(contextData.unit)
+        or IsSecretVal(contextData.name)
+        or IsSecretVal(contextData.server)
+        or IsSecretVal(contextData.surname)
+        or IsSecretVal(contextData.guid) then
+        return true
+    end
+    return false
+end
+
 local function ResolveContextUnit(ownerRegion, contextData, tag)
-    local ctxUnit = contextData and SafeMenuString(contextData.unit)
-    if ctxUnit then return ctxUnit end
-    local ownerUnit = ownerRegion and SafeMenuString(ownerRegion.unit)
-    if ownerUnit then return ownerUnit end
-    if tag == "MENU_UNIT_TARGET" then return "target"
-    elseif tag == "MENU_UNIT_FOCUS" then return "focus"
-    elseif tag == "MENU_UNIT_SELF" then return "player"
-    elseif tag == "MENU_UNIT_PET" then return "pet"
+    if contextData and CanAccessTable(contextData) then
+        local ctxUnit = SafeMenuString(contextData.unit)
+        if ctxUnit then return ctxUnit end
+    end
+    if ownerRegion and not IsSecretVal(ownerRegion) then
+        local okU, ownerUnit = pcall(function()
+            if ownerRegion.IsForbidden and ownerRegion:IsForbidden() then return nil end
+            if ownerRegion.unit ~= nil then return ownerRegion.unit end
+            if ownerRegion.GetUnit then return ownerRegion:GetUnit() end
+            if ownerRegion.GetAttribute then return ownerRegion:GetAttribute("unit") end
+            return nil
+        end)
+        if okU then
+            local safeUnit = SafeMenuString(ownerUnit)
+            if safeUnit then return safeUnit end
+        end
+    end
+    if tag == "MENU_UNIT_TARGET"
+        or tag == "MENU_UNIT_ENEMY_NPC"
+        or tag == "MENU_UNIT_NEUTRAL_NPC"
+        or tag == "MENU_UNIT_FRIENDLY_NPC"
+        or tag == "MENU_UNIT_NPC"
+        or tag == "MENU_UNIT_TARGET_NPC" then
+        return "target"
+    elseif tag == "MENU_UNIT_FOCUS" then
+        return "focus"
     end
     return nil
 end
 
+local function HasSecretUnitInfo(unit)
+    if not unit then return false end
+    if NS.IsUnitIdentitySecret and NS.IsUnitIdentitySecret(unit) then
+        return true
+    end
+    if UnitExists then
+        local okE, exists = pcall(UnitExists, unit)
+        if not okE or IsSecretVal(exists) then return true end
+        if not exists then return false end
+    end
+    if UnitName then
+        local okN, rawName, rawSecond = pcall(UnitName, unit)
+        if not okN or IsSecretVal(rawName) or IsSecretVal(rawSecond) then return true end
+    end
+    if UnitGUID then
+        local okG, guid = pcall(UnitGUID, unit)
+        if not okG or IsSecretVal(guid) then return true end
+    end
+    if UnitIsPlayer then
+        local okP, isPlayer = pcall(UnitIsPlayer, unit)
+        if not okP or IsSecretVal(isPlayer) then return true end
+    end
+    return false
+end
+
 local function ExtractContextName(ownerRegion, contextData, tag)
+    if HasSecretContextData(contextData) then return nil end
+
     local unit = ResolveContextUnit(ownerRegion, contextData, tag)
-    if unit and NS.SafeUnitExists and NS.SafeUnitExists(unit) and NS.GetBestUnitName then
-        local best = SafeMenuString(NS.GetBestUnitName(unit))
-        if best then return best end
+    if unit then
+        if HasSecretUnitInfo(unit) then return nil end
+        if NS.SafeUnitExists and NS.SafeUnitExists(unit) and NS.GetBestUnitName then
+            local best = SafeMenuString(NS.GetBestUnitName(unit))
+            if best then return best end
+        end
     end
 
-    local ctxName = contextData and SafeMenuString(contextData.name)
-    if ctxName then
-        local ctxServer = SafeMenuString(contextData.server)
-        if ctxServer and not string.find(ctxName, " ", 1, true) then
-            return ctxName .. " " .. ctxServer
+    if contextData and CanAccessTable(contextData) then
+        local ctxName = SafeMenuString(contextData.name)
+        if ctxName then
+            local ctxSurname = SafeMenuString(contextData.surname)
+            if ctxSurname and not string.find(ctxName, " ", 1, true) then
+                return ctxName .. " " .. ctxSurname
+            end
+            return ctxName
         end
-        return ctxName
     end
     return nil
 end
@@ -3849,11 +3970,27 @@ function NS.OpenForQuest(questID, questTitle)
 end
 
 local function ExtractQuestFromContext(ownerRegion, contextData)
-    local questID = (contextData and (contextData.questID or contextData.id))
-        or (ownerRegion and (ownerRegion.questID or ownerRegion.id))
-    local title = contextData and contextData.title
-    if (not title or title == "") and questID and C_QuestLog and C_QuestLog.GetTitleForQuestID then
-        title = C_QuestLog.GetTitleForQuestID(questID)
+    local questID = nil
+    local title = nil
+    if contextData and CanAccessTable(contextData) then
+        local rawID = contextData.questID or contextData.id
+        if not IsSecretVal(rawID) and type(rawID) == "number" and rawID > 0 then
+            questID = rawID
+        end
+        title = SafeMenuString(contextData.title)
+    end
+    if not questID and ownerRegion and not IsSecretVal(ownerRegion) then
+        local okID, rawID = pcall(function()
+            if ownerRegion.IsForbidden and ownerRegion:IsForbidden() then return nil end
+            return ownerRegion.questID or ownerRegion.id
+        end)
+        if okID and not IsSecretVal(rawID) and type(rawID) == "number" and rawID > 0 then
+            questID = rawID
+        end
+    end
+    if not title and questID and C_QuestLog and C_QuestLog.GetTitleForQuestID then
+        local okT, qTitle = pcall(C_QuestLog.GetTitleForQuestID, questID)
+        if okT then title = SafeMenuString(qTitle) end
     end
     return questID, title
 end
@@ -3951,17 +4088,7 @@ local function HookEllesmereQuestMenu()
     end
 end
 
-local function ExtractMenuTitle(rootDescription)
-    if not rootDescription or not rootDescription.EnumerateElementDescriptions or not (MenuUtil and MenuUtil.GetElementText) then
-        return nil
-    end
-    for _, desc in rootDescription:EnumerateElementDescriptions() do
-        local txt = SafeMenuString(MenuUtil.GetElementText(desc))
-        if txt then return txt end
-        break
-    end
-    return nil
-end
+local modifiedMenuRoots = setmetatable({}, { __mode = "k" })
 
 local function RegisterLegacyUnitMenus()
     local menuTags = {
@@ -3978,15 +4105,7 @@ local function RegisterLegacyUnitMenus()
         "MENU_UNIT_RAID",
         "MENU_UNIT_RAID_PLAYER",
         "MENU_UNIT_FOCUS",
-        "MENU_UNIT_SELF",
         "MENU_UNIT_FRIEND",
-        "MENU_UNIT_BOSS",
-        "MENU_UNIT_PET",
-        "MENU_UNIT_OTHERPET",
-        "MENU_UNIT_OTHERBATTLEPET",
-        "MENU_UNIT_BATTLEPET",
-        "MENU_UNIT_VEHICLE",
-        "MENU_UNIT_ARENAENEMY",
     }
 
     local seenTags = {}
@@ -3994,44 +4113,23 @@ local function RegisterLegacyUnitMenus()
         if type(tag) ~= "string" or tag == "" or seenTags[tag] then return end
         seenTags[tag] = true
         Menu.ModifyMenu(tag, function(ownerRegion, rootDescription, contextData)
-            if InCombatLockdown and InCombatLockdown() then return end
-            local ok, name = pcall(ExtractContextName, ownerRegion, contextData, tag)
-            name = ok and name or nil
-            if not name then
-                local okT, title = pcall(ExtractMenuTitle, rootDescription)
-                if okT and title then name = title end
-            end
-            local isTargetOrFocus = (tag == "MENU_UNIT_TARGET" or tag == "MENU_UNIT_FOCUS")
-            if not name and not isTargetOrFocus then return end
+            if IsRestrictedUnitMenuContext() then return end
+            if not rootDescription or IsSecretVal(rootDescription) or (issecrettable and issecrettable(rootDescription)) or modifiedMenuRoots[rootDescription] then return end
 
+            local ok, name = pcall(ExtractContextName, ownerRegion, contextData, tag)
+            if not ok or not name then return end
+
+            modifiedMenuRoots[rootDescription] = true
             rootDescription:CreateDivider()
             rootDescription:CreateTitle("MobSniper")
             rootDescription:CreateButton("Copy Name", function()
-                local targetName = name
-                if not targetName then
-                    local ok2, resolved = pcall(ExtractContextName, ownerRegion, contextData, tag)
-                    targetName = ok2 and resolved or nil
-                end
-                if targetName then
-                    ShowCopyName(targetName, false)
-                elseif NS.OpenTargetActions then
-                    NS.OpenTargetActions()
-                end
+                ShowCopyName(name, false)
             end)
-            local label = (name and NS.IsWatchedMob(name)) and "Remove from MobSniper" or "Add to MobSniper"
+            local label = NS.IsWatchedMob(name) and "Remove from MobSniper" or "Add to MobSniper"
             rootDescription:CreateButton(label, function()
-                local targetName = name
-                if not targetName then
-                    local ok2, resolved = pcall(ExtractContextName, ownerRegion, contextData, tag)
-                    targetName = ok2 and resolved or nil
-                end
-                if targetName then
-                    NS.ToggleMob(targetName)
-                elseif NS.OpenTargetActions then
-                    NS.OpenTargetActions()
-                end
+                NS.ToggleMob(name)
             end)
-            if name and ((NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()) or (NS.IsPlayerIgnored and NS.IsPlayerIgnored(name))) then
+            if (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()) or (NS.IsPlayerIgnored and NS.IsPlayerIgnored(name)) then
                 local skipped = NS.IsPlayerIgnored and NS.IsPlayerIgnored(name)
                 rootDescription:CreateButton(skipped and "Unskip in Player Radar" or "Skip in Player Radar", function()
                     if skipped then
@@ -4047,24 +4145,6 @@ local function RegisterLegacyUnitMenus()
     for _, tag in ipairs(menuTags) do
         RegisterUnitTag(tag)
     end
-
-    -- Also hook any additional UnitPopup menu tags registered by the client.
-    if UnitPopupManager and type(UnitPopupManager.menus) == "table" then
-        for which in pairs(UnitPopupManager.menus) do
-            if type(which) == "string" and which ~= "" then
-                RegisterUnitTag("MENU_UNIT_" .. which)
-            end
-        end
-    end
-
-    -- Catch any dynamically-opened UnitPopup tag that wasn't registered at login time.
-    if hooksecurefunc and type(UnitPopup_OpenMenu) == "function" then
-        hooksecurefunc("UnitPopup_OpenMenu", function(which)
-            if type(which) == "string" and which ~= "" then
-                RegisterUnitTag("MENU_UNIT_" .. which)
-            end
-        end)
-    end
 end
 
 local function RegisterContextMenus()
@@ -4077,9 +4157,14 @@ local function RegisterContextMenus()
         }
         for _, tag in ipairs(questMenuTags) do
             Menu.ModifyMenu(tag, function(ownerRegion, rootDescription, contextData)
-                local qID, qTitle = ExtractQuestFromContext(ownerRegion, contextData)
-                if not qID and not qTitle then return end
+                if InCombatLockdown and InCombatLockdown() then return end
+                if IsGamepadUIEnabled() then return end
+                if not rootDescription or IsSecretVal(rootDescription) or (issecrettable and issecrettable(rootDescription)) or modifiedMenuRoots[rootDescription] then return end
 
+                local ok, qID, qTitle = pcall(ExtractQuestFromContext, ownerRegion, contextData)
+                if not ok or (not qID and not qTitle) then return end
+
+                modifiedMenuRoots[rootDescription] = true
                 rootDescription:CreateDivider()
                 rootDescription:CreateTitle("MobSniper")
                 rootDescription:CreateButton("Open in MobSniper", function()
