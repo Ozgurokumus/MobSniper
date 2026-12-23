@@ -1316,3 +1316,90 @@ function Dungeons.GetEntranceText(dungeon)
     return string.format("Entrance: %s (%.1f, %.1f)", zName, ent.x, ent.y)
 end
 
+-- Known dungeon/raid boss names (Classic + Forever) for cross-zone quest objectivesText resolution
+-- when a quest has negative zoneOrSort (class quests) or sends players into another dungeon.
+local ICONIC_DUNGEON_BOSSES = {
+    { name = "Darkmaster Gandling", npcID = 1853 },
+    { name = "Death Knight Darkreaver", npcID = 14516 },
+    { name = "Baron Rivendare", npcID = 10440 },
+    { name = "Grand Crusader Dathrohan", npcID = 10812 },
+    { name = "Balnazzar", npcID = 10813 },
+    { name = "General Drakkisath", npcID = 10363 },
+    { name = "Overlord Wyrmthalak", npcID = 9568 },
+    { name = "Emperor Dagran Thaurissan", npcID = 9019 },
+    { name = "Emperor Thaurissan", npcID = 9019 },
+    { name = "Alzzin the Wildshaper", npcID = 11492 },
+    { name = "Prince Tortheldrin", npcID = 11486 },
+    { name = "King Gordok", npcID = 11501 },
+    { name = "Tendris Warpwood", npcID = 11489 },
+    { name = "Lethtendris", npcID = 14327 },
+    { name = "Shade of Eranikus", npcID = 5709 },
+    { name = "Varrox Bleakhoof", npcID = 247234 },
+    { name = "Nanaya", npcID = 261809 },
+}
+
+local function IsBossWordMatch(haystackLower, needleLower)
+    local s, e = string.find(haystackLower, needleLower, 1, true)
+    while s do
+        local before = (s > 1) and string.sub(haystackLower, s - 1, s - 1) or " "
+        local after = (e < #haystackLower) and string.sub(haystackLower, e + 1, e + 1) or " "
+        if not before:match("[%a]") and not after:match("[%a]") then
+            return true
+        end
+        s, e = string.find(haystackLower, needleLower, s + #needleLower, true)
+    end
+    return false
+end
+
+local bossTextPoolCache = nil
+local bossTextPoolJournalRef = nil
+function Dungeons.FindBossesInText(lowerText)
+    if type(lowerText) ~= "string" or #lowerText < 5 then return {} end
+    local journal = _G.ForeverDungeonJournal_NS
+    local jdb = journal and type(journal.DB) == "table" and journal.DB or nil
+    if not bossTextPoolCache or bossTextPoolJournalRef ~= jdb then
+        bossTextPoolJournalRef = jdb
+        bossTextPoolCache = {}
+        local seen = {}
+        local function addBoss(name, npcID)
+            if type(name) ~= "string" or #name < 6 then return end
+            local low = string.lower(name)
+            if seen[low] then
+                if npcID and not seen[low].npcID then seen[low].npcID = npcID end
+                return
+            end
+            local entry = { name = name, lower = low, npcID = (type(npcID) == "number" and npcID > 0) and npcID or nil }
+            seen[low] = entry
+            bossTextPoolCache[#bossTextPoolCache + 1] = entry
+        end
+        for _, b in ipairs(ICONIC_DUNGEON_BOSSES) do
+            addBoss(b.name, b.npcID)
+        end
+        for _, raid in pairs(CLASSIC_RAIDS) do
+            for _, b in ipairs(raid.bosses or {}) do
+                addBoss(b.name, b.npcID)
+            end
+        end
+        if jdb then
+            for _, record in pairs(jdb) do
+                if type(record) == "table" and type(record.bosses) == "table" then
+                    for _, b in ipairs(record.bosses) do
+                        if type(b) == "table" and not b.trash and type(b.name) == "string" then
+                            local nid = tonumber(b.npcId or b.npcID or b.id)
+                            addBoss(b.name, nid)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local matched = {}
+    for _, b in ipairs(bossTextPoolCache) do
+        if IsBossWordMatch(lowerText, b.lower) then
+            matched[#matched + 1] = b
+        end
+    end
+    return matched
+end
+

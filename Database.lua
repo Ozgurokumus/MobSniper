@@ -39,6 +39,18 @@ local objectIndex = {
     pointers = "ObjectPointers", query = "QueryObjectSingle", names = {}, lowerNames = {}, idsByName = {},
     primaryIDs = objectIDByName, spawns = objectSpawnCache, nameOverrides = OBJECT_NAME_OVERRIDES,
 }
+local itemIndex = {
+    pointers = "ItemPointers", query = "QueryItemSingle", names = itemNameCache, lowerNames = itemLowerCache,
+    idsByName = {}, primaryIDs = {}, fuzzyNames = {}, pendingWatch = {},
+}
+
+local function NormalizeFuzzyItemKey(lower)
+    if type(lower) ~= "string" or #lower < 10 or not string.find(lower, " ", 1, true) then
+        return nil
+    end
+    local key = lower:gsub("[^%a%d]", ""):gsub("[aeiou]+", "a")
+    return (#key >= 8) and key or nil
+end
 
 local function GetTimeMs()
     if debugprofilestop then
@@ -114,7 +126,31 @@ local function GetEntityName(qdb, index, id)
         index.primaryIDs[lower] = index.primaryIDs[lower] or id
     end
     -- A new same-name entry can add spawn points to the combined preview.
-    index.spawns[lower] = nil
+    if index.spawns then
+        index.spawns[lower] = nil
+    end
+    if index == itemIndex then
+        local fk = NormalizeFuzzyItemKey(lower)
+        if fk then
+            local prev = index.fuzzyNames[fk]
+            if prev == nil then
+                index.fuzzyNames[fk] = lower
+            elseif prev ~= lower then
+                index.fuzzyNames[fk] = false
+            end
+        end
+        if index.pendingWatch and (index.pendingWatch[lower] or (fk and index.pendingWatch[fk])) then
+            index.pendingWatch[lower] = nil
+            if fk then index.pendingWatch[fk] = nil end
+            if not index.pendingNotify and C_Timer and C_Timer.After and NS.OnSpawnNameIndexReady then
+                index.pendingNotify = true
+                C_Timer.After(0.05, function()
+                    index.pendingNotify = false
+                    if NS.OnSpawnNameIndexReady then NS.OnSpawnNameIndexReady() end
+                end)
+            end
+        end
+    end
     return name, lower
 end
 
@@ -122,6 +158,7 @@ local function StartNameIndex(qdb, index)
     local pointers = qdb[index.pointers]
     if type(pointers) ~= "table" or not qdb[index.query] or index.source == pointers then return end
     index.source = pointers
+    index.ready = false
     local iterate, state, cursor = pairs(pointers)
     local after = C_Timer and C_Timer.After
     local function BuildBatch(limit)
@@ -130,6 +167,7 @@ local function StartNameIndex(qdb, index)
         for _ = 1, limit do
             cursor = iterate(state, cursor)
             if cursor == nil then
+                index.ready = true
                 if after and NS.OnSpawnNameIndexReady then after(0, NS.OnSpawnNameIndexReady) end
                 return
             end
@@ -142,6 +180,63 @@ local function StartNameIndex(qdb, index)
     end
     -- Give small providers an immediate result, then share one cursor across all name lookups.
     BuildBatch(after and 32 or math.huge)
+end
+
+local function FindItemIDsByName(qdb, rawName)
+    if not qdb or type(rawName) ~= "string" then return nil end
+    local clean = rawName:match("^%s*(.-)%s*$")
+    if not clean or clean == "" then return nil end
+    local lower = string.lower(clean)
+
+    -- 1) Fast O(1) exact/plural/fuzzy lookup in itemIndex
+    local function lookupIndexed(key)
+        local ids = key and itemIndex.idsByName[key]
+        if type(ids) == "table" and #ids > 0 then return ids end
+        return nil
+    end
+
+    local found = lookupIndexed(lower)
+    if not found then
+        if #lower > 4 and string.sub(lower, -3) == "ies" then
+            found = lookupIndexed(string.sub(lower, 1, -4) .. "y")
+        elseif #lower > 3 and string.sub(lower, -2) == "es" then
+            found = lookupIndexed(string.sub(lower, 1, -3)) or lookupIndexed(string.sub(lower, 1, -2))
+        elseif #lower > 3 and string.sub(lower, -1) == "s" then
+            found = lookupIndexed(string.sub(lower, 1, -2))
+        else
+            found = lookupIndexed(lower .. "s") or lookupIndexed(lower .. "es")
+        end
+    end
+    local fk = NormalizeFuzzyItemKey(lower)
+    if not found and fk then
+        local fuzzyLower = itemIndex.fuzzyNames[fk]
+        if type(fuzzyLower) == "string" then
+            found = lookupIndexed(fuzzyLower)
+        end
+    end
+    if found then return found end
+
+    -- 2) Instant client-cache lookup via GetItemInfo (zero wait if item is cached by WoW)
+    local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    if getInfo then
+        local okI, _, link = pcall(getInfo, clean)
+        if okI and not (issecretvalue and issecretvalue(link)) and type(link) == "string" then
+            local idStr = link:match("item:(%d+)")
+            local idNum = idStr and tonumber(idStr)
+            if idNum and idNum > 0 then
+                GetEntityName(qdb, itemIndex, idNum)
+                return { idNum }
+            end
+        end
+    end
+
+    -- 3) Start async time-sliced itemIndex build and watch for this item so My Quests auto-refreshes when found
+    if not itemIndex.ready then
+        itemIndex.pendingWatch[lower] = true
+        if fk then itemIndex.pendingWatch[fk] = true end
+        StartNameIndex(qdb, itemIndex)
+    end
+    return nil
 end
 
 -- Verified numeric FileDataIDs (reliable on WoW: Forever 1.60.x modern client)
@@ -998,6 +1093,7 @@ function DB.WarmSpawnNameIndexes()
     if not qdb then return end
     StartNameIndex(qdb, npcIndex)
     StartNameIndex(qdb, objectIndex)
+    StartNameIndex(qdb, itemIndex)
 end
 
 function DB.HasQuestie()
@@ -1154,16 +1250,27 @@ local function GetCachedNPCLower(qdb, npcID)
     return select(2, GetEntityName(qdb, npcIndex, npcID))
 end
 
-local function IsWordMatchInText(haystackLower, needleLower)
+local function IsWordMatchInText(haystackLower, needleLower, allowPlural)
     local startIdx = 1
     local nLen = #needleLower
     while true do
         local s, e = string.find(haystackLower, needleLower, startIdx, true)
         if not s then return false end
         local before = (s > 1) and string.sub(haystackLower, s - 1, s - 1) or " "
-        local after = (e < #haystackLower) and string.sub(haystackLower, e + 1, e + 1) or " "
-        if not before:match("[%a]") and not after:match("[%a]") then
-            return true
+        if not before:match("[%a]") then
+            local after = (e < #haystackLower) and string.sub(haystackLower, e + 1, e + 1) or " "
+            if not after:match("[%a]") then
+                return true
+            end
+            if allowPlural and nLen >= 5 then
+                if after == "s" then
+                    local after2 = (e + 1 < #haystackLower) and string.sub(haystackLower, e + 2, e + 2) or " "
+                    if not after2:match("[%a]") then return true end
+                elseif after == "e" and string.sub(haystackLower, e + 2, e + 2) == "s" then
+                    local after3 = (e + 2 < #haystackLower) and string.sub(haystackLower, e + 3, e + 3) or " "
+                    if not after3:match("[%a]") then return true end
+                end
+            end
         end
         startIdx = s + nLen
     end
@@ -1714,10 +1821,52 @@ local function FormatQuestSubtitle(sourceKind, mobs, sources, liveObjs)
     end
 end
 
+local function ExtractMonsterNameFromObjective(desc)
+    if type(desc) ~= "string" then return nil end
+    local clean = desc:gsub("%s*%([Cc]omplete%)%s*$", ""):match("^%s*(.-)%s*$")
+    if not clean or clean == "" then return nil end
+
+    -- Modern format: "0/8 Gorishi Stinger slain" / "killed" / "defeated"
+    local name = clean:match("^%d+/%d+%s+(.-)%s+[Ss]lain$")
+        or clean:match("^%d+/%d+%s+(.-)%s+[Kk]illed$")
+        or clean:match("^%d+/%d+%s+(.-)%s+[Dd]efeated$")
+    if name and name ~= "" then return name end
+
+    -- Classic format: "Gorishi Stinger slain: 0/8"
+    name = clean:match("^(.-)%s+[Ss]lain:%s*%d+/%d+")
+        or clean:match("^(.-)%s+[Kk]illed:%s*%d+/%d+")
+        or clean:match("^(.-)%s+[Dd]efeated:%s*%d+/%d+")
+    if name and name ~= "" then return name end
+
+    -- "Headmaster's Records: 0/1"
+    name = clean:match("^(.-):%s*%d+/%d+")
+    if name and name ~= "" then return name end
+
+    -- "0/1 Headmaster's Records"
+    name = clean:match("^%d+/%d+%s+(.+)$")
+    if name and name ~= "" then return name end
+
+    -- Non-counter action phrasing: "Slay Darkmaster Gandling", "Collect Headmaster's Records"
+    name = clean:match("^[Ss]lay%s+(.+)$")
+        or clean:match("^[Kk]ill%s+(.+)$")
+        or clean:match("^[Dd]efeat%s+(.+)$")
+        or clean:match("^[Cc]ollect%s+(.+)$")
+        or clean:match("^[Gg]ather%s+(.+)$")
+        or clean:match("^[Rr]etrieve%s+(.+)$")
+        or clean:match("^[Aa]cquire%s+(.+)$")
+    if name and name ~= "" then
+        name = name:gsub("[%.!]+$", ""):match("^%s*(.-)%s*$")
+        if name and name ~= "" then return name end
+    end
+
+    return nil
+end
+
 function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyForTurnIn)
     local qdb = GetQuestieDB()
     if not qdb or not questID then return {}, "none", {} end
 
+    local activeObjs = preloadedObjs or GetActiveObjectivesForQuestID(questID)
     local completionFilter = nil
     if onlyIncomplete then
         if isReadyForTurnIn == nil and C_QuestLog and C_QuestLog.ReadyForTurnIn then
@@ -1726,11 +1875,10 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyFor
         if isReadyForTurnIn == true then
             completionFilter = {
                 allFinished = true,
-                rawObjs = preloadedObjs or {},
+                rawObjs = activeObjs or {},
                 IsFinished = function() return true end,
             }
         else
-            local activeObjs = preloadedObjs or GetActiveObjectivesForQuestID(questID)
             completionFilter = BuildCompletionFilter(activeObjs)
         end
     end
@@ -1828,7 +1976,11 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyFor
         local npcIDByLower = {}
         if type(itemNpcSources) == "table" then
             for id, n in pairs(itemNpcSources) do
-                npcIDByLower[string.lower(n)] = npcIDByLower[string.lower(n)] or id
+                local low = string.lower(n)
+                local prev = npcIDByLower[low]
+                if not prev or id < prev then
+                    npcIDByLower[low] = id
+                end
             end
         end
         if isVendorOnly then
@@ -2086,28 +2238,118 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyFor
             return names, "location", clean
         end
 
-        -- Last-resort combat fallback: scan objectivesText for exact full names of strictly hostile NPCs in the quest's zone,
+        -- Live Quest Log objective fallback for new/custom WoW: Forever quests not yet in QuestieDB
+        -- (e.g. "In Demand - Plague Records" -> "0/1 Headmaster's Records" -> Item 272023 -> Darkmaster Gandling)
+        -- or quests in QuestieDB missing item/object objective links.
+        if type(activeObjs) == "table" and #activeObjs > 0 then
+            for _, lObj in ipairs(activeObjs) do
+                if lObj and lObj.desc and (not onlyIncomplete or not lObj.finished) then
+                    local subj = ExtractMonsterNameFromObjective(lObj.desc)
+                    if subj and subj ~= "" then
+                        if lObj.objType == "monster" then
+                            addMobSource(subj, DB.GetMobNPCID(subj))
+                        elseif lObj.objType == "object" then
+                            local oName = StripTrailingObjectiveVerb(subj) or subj
+                            local oLower = string.lower(oName)
+                            local oIDs = objectIndex.idsByName[oLower]
+                            if type(oIDs) == "table" and #oIDs > 0 then
+                                for _, oid in ipairs(oIDs) do
+                                    addObjectWithOwnerCheck(oid, lObj.desc, nil, false)
+                                end
+                            else
+                                local oid = DB.GetObjectIDByName(oName)
+                                if oid then
+                                    addObjectWithOwnerCheck(oid, lObj.desc, nil, false)
+                                else
+                                    local entry = objByLower[oLower]
+                                    if not entry then
+                                        entry = { name = oName, isObject = true }
+                                        objByLower[oLower] = entry
+                                        objSources[#objSources + 1] = entry
+                                    end
+                                end
+                            end
+                        elseif lObj.objType == "item" or not lObj.objType then
+                            local matchedItemIDs = FindItemIDsByName(qdb, subj)
+                            local beforeMobs, beforeObjs, beforeVendors = #mobSources, #objSources, #vendorSources
+                            if type(matchedItemIDs) == "table" then
+                                for _, iid in ipairs(matchedItemIDs) do
+                                    collectItemForQuest(iid, subj)
+                                end
+                            end
+                            -- If no item drops resolved, check if the objective name directly matches a known world object or NPC
+                            if #mobSources == beforeMobs and #objSources == beforeObjs and #vendorSources == beforeVendors then
+                                local sLower = string.lower(subj)
+                                local directOIDs = objectIndex.idsByName[sLower]
+                                if type(directOIDs) == "table" and #directOIDs > 0 then
+                                    for _, oid in ipairs(directOIDs) do
+                                        addObjectWithOwnerCheck(oid, lObj.desc, subj, false)
+                                    end
+                                elseif npcIndex.idsByName[sLower] and #npcIndex.idsByName[sLower] > 0 then
+                                    addMobID(npcIndex.idsByName[sLower][1])
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            if #mobSources > 0 or #objSources > 0 then
+                table.sort(mobSources, function(a, b) return a.name < b.name end)
+                table.sort(objSources, function(a, b) return a.name < b.name end)
+                if #mobSources > 0 and #objSources > 0 then
+                    local combined = {}
+                    for _, s in ipairs(mobSources) do combined[#combined + 1] = s end
+                    for _, s in ipairs(objSources) do combined[#combined + 1] = s end
+                    local names, clean = finalizeSources(combined)
+                    return names, "mixed", clean
+                elseif #mobSources > 0 then
+                    local names, clean = finalizeSources(mobSources)
+                    return names, "mobs", clean
+                else
+                    local names, clean = finalizeSources(objSources)
+                    return names, "objects", clean
+                end
+            end
+            if #vendorSources > 0 then
+                table.sort(vendorSources, function(a, b) return a.name < b.name end)
+                local names, clean = finalizeSources(vendorSources)
+                return names, "vendor", clean
+            end
+        end
+
+        -- Last-resort combat/object fallback: scan objectivesText for exact/plural names of hostile NPCs in the quest's zone,
+        -- dungeon/raid bosses (works for negative zoneOrSort class quests & cross-zone dungeon quests), or known world objects,
         -- excluding quest-givers & turn-in NPCs so gathering/delivery quests are never hijacked.
-        if questZoneID then
-            local objTexts = SafeQuery(qdb.QueryQuestSingle, questID, "objectivesText")
-            if type(objTexts) == "table" and #objTexts > 0 then
-                local excludedNPCs = {}
-                local sbCheck = SafeQuery(qdb.QueryQuestSingle, questID, "startedBy")
-                local fbCheck = SafeQuery(qdb.QueryQuestSingle, questID, "finishedBy")
-                if type(sbCheck) == "table" and type(sbCheck[1]) == "table" then
-                    for _, id in ipairs(sbCheck[1]) do excludedNPCs[id] = true end
+        local objTexts = SafeQuery(qdb.QueryQuestSingle, questID, "objectivesText")
+        if type(objTexts) == "table" and #objTexts > 0 then
+            local excludedNPCs, excludedLower = {}, {}
+            local sbCheck = SafeQuery(qdb.QueryQuestSingle, questID, "startedBy")
+            local fbCheck = SafeQuery(qdb.QueryQuestSingle, questID, "finishedBy")
+            if type(sbCheck) == "table" and type(sbCheck[1]) == "table" then
+                for _, id in ipairs(sbCheck[1]) do
+                    excludedNPCs[id] = true
+                    local ln = GetCachedNPCLower(qdb, id)
+                    if ln then excludedLower[ln] = true end
                 end
-                if type(fbCheck) == "table" and type(fbCheck[1]) == "table" then
-                    for _, id in ipairs(fbCheck[1]) do excludedNPCs[id] = true end
+            end
+            if type(fbCheck) == "table" and type(fbCheck[1]) == "table" then
+                for _, id in ipairs(fbCheck[1]) do
+                    excludedNPCs[id] = true
+                    local ln = GetCachedNPCLower(qdb, id)
+                    if ln then excludedLower[ln] = true end
                 end
-                local combined = string.lower(table.concat(objTexts, " "))
+            end
+            local combined = string.lower(table.concat(objTexts, " "))
+
+            if questZoneID then
                 local zIndex = EnsureZoneNPCsIndex(qdb)
                 local zoneNPCs = zIndex[questZoneID]
                 if zoneNPCs then
                     for _, npcID in ipairs(zoneNPCs) do
                         if not excludedNPCs[npcID] then
                             local lowerName = GetCachedNPCLower(qdb, npcID)
-                            if lowerName and #lowerName >= 5 and IsWordMatchInText(combined, lowerName) then
+                            if lowerName and #lowerName >= 5 and IsWordMatchInText(combined, lowerName, true) then
                                 local friendly = SafeQuery(qdb.QueryNPCSingle, npcID, "friendlyToFaction")
                                 if (not friendly or friendly == "") and not (completionFilter and completionFilter.IsFinished(lowerName, nil)) then
                                     addMobID(npcID)
@@ -2117,12 +2359,53 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyFor
                     end
                 end
             end
+
+            -- Cross-zone & class-quest boss match (e.g. Tendris Warpwood, Death Knight Darkreaver, Darkmaster Gandling)
+            if #mobSources == 0 and NS.Dungeons and NS.Dungeons.FindBossesInText then
+                local bossMatches = NS.Dungeons.FindBossesInText(combined)
+                for _, b in ipairs(bossMatches) do
+                    if b.name and not excludedLower[b.lower] and not (b.npcID and excludedNPCs[b.npcID])
+                        and not (completionFilter and completionFilter.IsFinished(b.name, nil)) then
+                        if b.npcID then
+                            addMobID(b.npcID)
+                        else
+                            addMobSource(b.name, DB.GetMobNPCID(b.name))
+                        end
+                    end
+                end
+            end
+
+            -- Known world-object mentions in objectivesText (e.g. "Peasant Woodpiles", "Gordok Tribute Chest")
+            if #mobSources == 0 and #objSources == 0 and next(objectIndex.idsByName) ~= nil then
+                for oLower, oIDs in pairs(objectIndex.idsByName) do
+                    if #oLower >= 8 and not GENERIC_WORLD_CHEST_NAMES[oLower]
+                        and string.find(oLower, " ", 1, true)
+                        and IsWordMatchInText(combined, oLower, true)
+                        and not (completionFilter and completionFilter.IsFinished(oLower, nil)) then
+                        for _, oid in ipairs(oIDs) do
+                            addObjectID(oid, nil, true)
+                        end
+                    end
+                end
+            end
         end
 
-        if #mobSources > 0 then
+        if #mobSources > 0 or #objSources > 0 then
             table.sort(mobSources, function(a, b) return a.name < b.name end)
-            local names, clean = finalizeSources(mobSources)
-            return names, "mobs", clean
+            table.sort(objSources, function(a, b) return a.name < b.name end)
+            if #mobSources > 0 and #objSources > 0 then
+                local combined = {}
+                for _, s in ipairs(mobSources) do combined[#combined + 1] = s end
+                for _, s in ipairs(objSources) do combined[#combined + 1] = s end
+                local names, clean = finalizeSources(combined)
+                return names, "mixed", clean
+            elseif #mobSources > 0 then
+                local names, clean = finalizeSources(mobSources)
+                return names, "mobs", clean
+            else
+                local names, clean = finalizeSources(objSources)
+                return names, "objects", clean
+            end
         end
     end
 
@@ -2203,24 +2486,6 @@ function DB.GetMobsForQuestID(questID, onlyIncomplete, preloadedObjs, isReadyFor
     end
 
     return {}, "none", {}
-end
-
-local function ExtractMonsterNameFromObjective(desc)
-    if type(desc) ~= "string" then return nil end
-    -- Modern format: "0/8 Gorishi Stinger slain" or Classic format: "Gorishi Stinger slain: 0/8"
-    local name = desc:match("^%d+/%d+%s+(.-)%s+[Ss]lain$")
-    if name and name ~= "" then return name end
-
-    name = desc:match("^(.-)%s+[Ss]lain:%s*%d+/%d+")
-    if name and name ~= "" then return name end
-
-    name = desc:match("^(.-):%s*%d+/%d+")
-    if name and name ~= "" then return name end
-
-    name = desc:match("^%d+/%d+%s+(.+)$")
-    if name and name ~= "" then return name end
-
-    return nil
 end
 
 -- Reads active quests using modern C_QuestLog (WoW: Forever 1.60.x) with Classic fallback
@@ -2437,6 +2702,10 @@ end
 function DB.InvalidateActiveQuestCache()
     activeQuestLogCache = nil
     activeQuestLogTime = 0
+end
+
+function DB.InvalidateQuestTargetsMetaCache()
+    wipe(questTargetsMetaCache)
 end
 
 function DB.RecordTeammateQuestProgress(playerName, questID, objMap)
@@ -3144,20 +3413,7 @@ local function SearchQuestieItems(queryLower, results, limit, stepFn)
             if stepFn() == false then break end
         end
 
-        local name = itemNameCache[itemID]
-        local lowerName = itemLowerCache[itemID]
-        if name == nil then
-            local iName = SafeQuery(qdb.QueryItemSingle, itemID, "name")
-            if type(iName) == "string" then
-                name = iName
-                lowerName = string.lower(iName)
-                itemNameCache[itemID] = name
-                itemLowerCache[itemID] = lowerName
-            else
-                itemNameCache[itemID] = false
-                name = false
-            end
-        end
+        local name, lowerName = GetEntityName(qdb, itemIndex, itemID)
 
         if name and lowerName then
             local tier = GetMatchTier(lowerName, queryLower)

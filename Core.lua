@@ -2211,7 +2211,14 @@ pcall(eventFrame.RegisterEvent, eventFrame, "USER_WAYPOINT_UPDATED")
 
 local questSyncTimer = nil
 function NS.OnSpawnNameIndexReady()
-    if not MobSniperDB or #NS.GetWatchList() == 0 then return end
+    if not MobSniperDB then return end
+    if NS.DB and NS.DB.InvalidateQuestTargetsMetaCache then
+        NS.DB.InvalidateQuestTargetsMetaCache()
+    end
+    if NS.OnNameIndexReadyUI then
+        NS.OnNameIndexReadyUI()
+    end
+    if #NS.GetWatchList() == 0 then return end
     RebuildLookup()
     if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
@@ -2346,10 +2353,11 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
             local function WarmAfterLogin(attempt)
                 local ready = NS.DB and NS.DB.HasQuestie and NS.DB.HasQuestie()
                 if ready then
-                    if #NS.GetWatchList() > 0 and NS.DB and NS.DB.WarmSpawnNameIndexes then
+                    if NS.DB and NS.DB.WarmSpawnNameIndexes then
                         NS.DB.WarmSpawnNameIndexes()
                     end
                     RebuildLookup()
+                    if NS.OnNameIndexReadyUI then NS.OnNameIndexReadyUI() end
                     if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
                     if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
                     if NS.Map and NS.Map.RefreshPins then NS.Map.RefreshPins() end

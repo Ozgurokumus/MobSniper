@@ -2501,6 +2501,12 @@ local function RunSearch()
     end
 end
 NS.RefreshCurrentView = RunSearch
+NS.OnNameIndexReadyUI = function()
+    if not mainFrame or not mainFrame:IsShown() then return end
+    if currentMode == "ACTIVE" or (currentMode == "ALL" and searchBox and (searchBox:GetText() or "") == "") then
+        RunSearch()
+    end
+end
 NS.OnRecentSnipesUpdated = function()
     if mainFrame and mainFrame:IsShown() and currentMode == "RECENT" then
         RunSearch()
