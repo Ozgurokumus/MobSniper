@@ -3,13 +3,14 @@
 ## Title: MobSniper
 ## Notes: Mob & ground object scanner, interactive 3D viewer, zoomable spawn maps, OpenMap integration, and one-click/keybind targeter.
 ## Author: MobSniper
-## Version: 1.1.12
+## Version: 1.1.13
 ## X-Curse-Project-ID: 1869777
 ## SavedVariables: MobSniperDB
 ## OptionalDeps: Questie, QuestieDB, OpenMap, ForeverDungeonJournal, EllesmereUI, EllesmereUIQuestTracker
 
 Database.lua
 Dungeons.lua
+MobAbilities.lua
 Core.lua
 MinimapTiles.lua
 Map.lua

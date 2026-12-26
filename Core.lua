@@ -9,6 +9,8 @@ local DEFAULTS = {
     watchedObjects = {},  -- [lowerName] = true for ground objects (excluded from /tar macro)
     watchedTargets = {},  -- [lowerName] = { isObject?, isSpot?, spotKey?, questID?, npcID?, objectID?, objectIDs?, exactObject? }
     watchQuests = {},     -- [lowerName][questID] = title of the quest used to add the target
+    mobEffects = {},      -- [lowerName] = { name = string, effects = { ... }, raidMark = 1..8|nil, note = string }
+    learnedMobEffects = {}, -- [lowerName] = { "Silence", ... } auto-learned from live enemy casts
     npcIDs = {},          -- [lowerName] = npcID persistent cache so 3D portraits load instantly after /reload
     favoriteSearches = {}, -- array of { query = string, mode = string }
     savedLists = {},      -- array of { name = string, mobs = { ... } }
@@ -202,6 +204,17 @@ local function InitDB()
         MobSniperDB.npcIDs = {}
     end
     if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    if type(MobSniperDB.mobEffects) ~= "table" then MobSniperDB.mobEffects = {} end
+    if type(MobSniperDB.learnedMobEffects) ~= "table" then MobSniperDB.learnedMobEffects = {} end
+    if type(MobSniperDB.effectRadar) ~= "table" then
+        MobSniperDB.effectRadar = { enabled = false, effects = {}, applyMobs = true, applyPlayers = false, raidMark = 8, autoLearn = true }
+    else
+        if type(MobSniperDB.effectRadar.effects) ~= "table" then MobSniperDB.effectRadar.effects = {} end
+        if MobSniperDB.effectRadar.applyMobs == nil then MobSniperDB.effectRadar.applyMobs = true end
+        if MobSniperDB.effectRadar.applyPlayers == nil then MobSniperDB.effectRadar.applyPlayers = false end
+        if type(MobSniperDB.effectRadar.raidMark) ~= "number" then MobSniperDB.effectRadar.raidMark = 8 end
+        if MobSniperDB.effectRadar.autoLearn == nil then MobSniperDB.effectRadar.autoLearn = true end
+    end
     if type(MobSniperDB.savedPlayerPresets) ~= "table" then MobSniperDB.savedPlayerPresets = {} end
     if type(MobSniperDB.playerFilter) ~= "table" then
         MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
@@ -790,6 +803,7 @@ function NS.BuildMacroText()
     local list = MobSniperDB.watchList
     local hasWatch = type(list) == "table" and #list > 0
     local playerFilterActive = NS.IsPlayerFilterActive()
+    local effectRadarActive = NS.IsEffectRadarActive and NS.IsEffectRadarActive() or false
     local spotted = NS.currentNearbyMob or (NS.lastSpottedMob and NS.lastSpottedMob.name)
     local hasNearbyPlayers = playerFilterActive and type(NS.currentNearbyPlayers) == "table" and #NS.currentNearbyPlayers > 0
     local lastSpottedIsPlayer = playerFilterActive and NS.lastSpottedMob and NS.lastSpottedMob.isPlayer and NS.lastSpottedMob.name and not NS.IsPlayerIgnored(NS.lastSpottedMob.name)
@@ -797,25 +811,15 @@ function NS.BuildMacroText()
         (NS.currentNearbyMob and NS.currentNearbyIsPlayer and not NS.IsPlayerIgnored(NS.currentNearbyMob))
         or (lastSpottedIsPlayer and NS.lastSpottedMob.name == spotted)
     )
-    if not hasWatch and not spottedIsPlayer and not hasNearbyPlayers and not lastSpottedIsPlayer then
+    local spottedIsEffectRadar = effectRadarActive and spotted and spotted ~= "" and (
+        (NS.currentNearbyMob == spotted and NS.currentNearbyIsEffectRadar)
+        or (NS.lastSpottedMob and NS.lastSpottedMob.name == spotted and NS.lastSpottedMob.isEffectRadar)
+    )
+    if not hasWatch and not spottedIsPlayer and not hasNearbyPlayers and not lastSpottedIsPlayer and not spottedIsEffectRadar then
         return ""
     end
 
     local skipDead = MobSniperDB.skipDead
-    local suffix = ""
-    if skipDead then
-        suffix = "\n/cleartarget [dead]"
-    end
-    if MobSniperDB.autoSkull or MobSniperDB.partyPing then
-        suffix = suffix .. (skipDead and "\n/stopmacro [noexists]" or "\n/stopmacro [noexists][dead]")
-        -- Put Skull FIRST so a "Can't ping this." never blocks Skull marking
-        if MobSniperDB.autoSkull then
-            suffix = suffix .. "\n/tm 8"
-        end
-        if MobSniperDB.partyPing then
-            suffix = suffix .. "\n/ping [@target] warning"
-        end
-    end
 
     -- Prioritize whatever was spotted first (watched mob OR matched player(s)), then follow Watch List order.
     -- For players, include both full name (e.g. FirstName Surname) and short name fallback so /tar always resolves.
@@ -838,7 +842,7 @@ function NS.BuildMacroText()
         end
     end
 
-    if spotted and spotted ~= "" and not spottedIsPlayer and NS.IsWatchedMob(spotted) and not NS.IsObjectTarget(spotted) and not NS.IsLocationSpot(spotted) then
+    if spotted and spotted ~= "" and not spottedIsPlayer and (NS.IsWatchedMob(spotted) or spottedIsEffectRadar) and not NS.IsObjectTarget(spotted) and not NS.IsLocationSpot(spotted) then
         AddTarget(watchLookup[string.lower(spotted)] or spotted)
     end
     if playerFilterActive then
@@ -861,6 +865,26 @@ function NS.BuildMacroText()
 
     if #ordered == 0 then
         return ""
+    end
+
+    local customMark = NS.GetMobRaidMark and NS.GetMobRaidMark(ordered[1], spottedIsPlayer and true or false) or nil
+    if not customMark and spottedIsEffectRadar and MobSniperDB.effectRadar and type(MobSniperDB.effectRadar.raidMark) == "number" then
+        customMark = MobSniperDB.effectRadar.raidMark
+    end
+    local markIdx = customMark or (MobSniperDB.autoSkull and 8 or nil)
+    local suffix = ""
+    if skipDead then
+        suffix = "\n/cleartarget [dead]"
+    end
+    if markIdx or MobSniperDB.partyPing then
+        suffix = suffix .. (skipDead and "\n/stopmacro [noexists]" or "\n/stopmacro [noexists][dead]")
+        -- Put Raid Mark FIRST so a "Can't ping this." never blocks marking
+        if markIdx then
+            suffix = suffix .. "\n/tm " .. tostring(markIdx)
+        end
+        if MobSniperDB.partyPing then
+            suffix = suffix .. "\n/ping [@target] warning"
+        end
     end
 
     local lines = { "/cleartarget" }
@@ -1095,6 +1119,17 @@ local function RememberWatchQuest(lower, quest)
     if type(questID) ~= "number" or questID <= 0 or type(lower) ~= "string" then return end
     if not MobSniperDB then return end
     if type(MobSniperDB.watchQuests) ~= "table" then MobSniperDB.watchQuests = {} end
+    if type(MobSniperDB.mobEffects) ~= "table" then MobSniperDB.mobEffects = {} end
+    if type(MobSniperDB.learnedMobEffects) ~= "table" then MobSniperDB.learnedMobEffects = {} end
+    if type(MobSniperDB.effectRadar) ~= "table" then
+        MobSniperDB.effectRadar = { enabled = false, effects = {}, applyMobs = true, applyPlayers = false, raidMark = 8, autoLearn = true }
+    else
+        if type(MobSniperDB.effectRadar.effects) ~= "table" then MobSniperDB.effectRadar.effects = {} end
+        if MobSniperDB.effectRadar.applyMobs == nil then MobSniperDB.effectRadar.applyMobs = true end
+        if MobSniperDB.effectRadar.applyPlayers == nil then MobSniperDB.effectRadar.applyPlayers = false end
+        if type(MobSniperDB.effectRadar.raidMark) ~= "number" then MobSniperDB.effectRadar.raidMark = 8 end
+        if MobSniperDB.effectRadar.autoLearn == nil then MobSniperDB.effectRadar.autoLearn = true end
+    end
     if type(MobSniperDB.savedPlayerPresets) ~= "table" then MobSniperDB.savedPlayerPresets = {} end
     if type(MobSniperDB.playerFilter) ~= "table" then
         MobSniperDB.playerFilter = { enabled = false, classes = {}, minLevel = 1, maxLevel = 60, faction = "ALL", rules = {} }
@@ -1404,14 +1439,27 @@ function NS.SaveWatchListPreset(name)
         return false
     end
 
-    local copy, quests = {}, {}
+    local copy, quests, effects = {}, {}, {}
     for _, m in ipairs(MobSniperDB.watchList) do
         copy[#copy + 1] = m
+        local lower = string.lower(m)
         local sources = NS.GetWatchQuestSources(m)
         if sources then
-            local lower = string.lower(m)
             quests[lower] = {}
             for id, title in pairs(sources) do quests[lower][id] = title end
+        end
+        local fx = NS.GetMobEffectInfo and NS.GetMobEffectInfo(m)
+        if fx then
+            local fxList = {}
+            for _, e in ipairs(fx.effects or {}) do fxList[#fxList + 1] = e end
+            effects[lower] = {
+                name = fx.name or m,
+                effects = fxList,
+                raidMark = fx.raidMark,
+                note = fx.note,
+                applyMobs = (fx.applyMobs ~= false),
+                applyPlayers = (fx.applyPlayers == true),
+            }
         end
     end
 
@@ -1421,12 +1469,13 @@ function NS.SaveWatchListPreset(name)
             preset.name = name
             preset.mobs = copy
             preset.quests = quests
+            preset.mobEffects = effects
             Print("Updated saved list: |cffffd100" .. name .. "|r (" .. #copy .. " mobs)")
             return true
         end
     end
 
-    table.insert(MobSniperDB.savedLists, 1, { name = name, mobs = copy, quests = quests })
+    table.insert(MobSniperDB.savedLists, 1, { name = name, mobs = copy, quests = quests, mobEffects = effects })
     Print("Saved Watch List: |cffffd100" .. name .. "|r (" .. #copy .. " mobs)")
     return true
 end
@@ -1438,6 +1487,13 @@ function NS.LoadWatchListPreset(idx, append)
     for lower, sources in pairs(preset.quests or {}) do
         if watchLookup[lower] then
             for id, title in pairs(sources) do RememberWatchQuest(lower, { questID = id, questTitle = title }) end
+        end
+    end
+    if type(preset.mobEffects) == "table" and NS.SetMobEffects then
+        for lower, fx in pairs(preset.mobEffects) do
+            if watchLookup[lower] and type(fx) == "table" then
+                NS.SetMobEffects(fx.name or watchLookup[lower], fx.effects, fx.raidMark, fx.note, true, fx.applyMobs, fx.applyPlayers)
+            end
         end
     end
     if append then
@@ -1637,7 +1693,8 @@ local function CheckUnit(unit)
     if unit == "player" then return nil end
     local hasWatch = #MobSniperDB.watchList > 0
     local hasPlayerFilter = NS.IsPlayerFilterActive()
-    if not hasWatch and not hasPlayerFilter then return nil end
+    local hasEffectRadar = NS.IsEffectRadarActive and NS.IsEffectRadarActive() or false
+    if not hasWatch and not hasPlayerFilter and not hasEffectRadar then return nil end
     if SafeBool(UnitExists(unit), nil) == false then return nil end
     -- Fail open (false) when UnitIsDead or UnitIsUnit returns a secret value in WoW: Forever,
     -- otherwise combat/instance secret booleans silently drop living watched mobs.
@@ -1650,7 +1707,7 @@ local function CheckUnit(unit)
     local realGuid = SafeString(UnitGUID(unit))
     local guidNpcID = ExtractNPCIDFromGUID(realGuid)
 
-    local matchedName, isPlayerMatch, pClassDisplay, pClassFile, pLevel
+    local matchedName, isPlayerMatch, isEffectRadarMatch, pClassDisplay, pClassFile, pLevel
     if hasWatch and fullName and NS.IsWatchedMob(fullName) then
         matchedName = fullName
     elseif hasWatch and shortName and NS.IsWatchedMob(shortName) then
@@ -1668,6 +1725,21 @@ local function CheckUnit(unit)
             end
         end
     end
+    if not matchedName and hasEffectRadar then
+        local candName = fullName or shortName
+        if candName then
+            local uIsPlayer = SafeBool(UnitIsPlayer(unit), false)
+            local uIsFriendly = (not uIsPlayer) and SafeBool(UnitIsFriend("player", unit), false) or false
+            if not uIsFriendly then
+                local matchedFx = NS.MatchesEffectRadar and NS.MatchesEffectRadar(candName, uIsPlayer) or nil
+                if matchedFx and #matchedFx > 0 then
+                    matchedName = candName
+                    isEffectRadarMatch = true
+                    if uIsPlayer then isPlayerMatch = true end
+                end
+            end
+        end
+    end
     if not matchedName then return nil end
     local name = matchedName
 
@@ -1679,10 +1751,17 @@ local function CheckUnit(unit)
     local npcID = (not isPlayerMatch) and (guidNpcID or (NS.DB and NS.DB.GetMobNPCID(name))) or nil
     local now = GetTime()
 
+    local isUnitPlayer = isPlayerMatch or SafeBool(UnitIsPlayer(unit), false)
+    local allFxPlain = (NS.FormatAllMobEffects and NS.FormatAllMobEffects(name, false, isUnitPlayer)) or nil
+    local radarMark = (NS.GetMobRaidMark and NS.GetMobRaidMark(name, isUnitPlayer))
+        or (isEffectRadarMatch and MobSniperDB.effectRadar and MobSniperDB.effectRadar.raidMark) or nil
+
     local prevSpotted = NS.lastSpottedMob and NS.lastSpottedMob.name
     NS.lastSpottedMob = {
         name = name, shortName = shortName, time = now, npcID = npcID, unit = unit,
-        isPlayer = isPlayerMatch, classFile = pClassFile, className = pClassDisplay, level = pLevel,
+        isPlayer = isPlayerMatch, isEffectRadar = isEffectRadarMatch,
+        effects = allFxPlain, raidMark = radarMark,
+        classFile = pClassFile, className = pClassDisplay, level = pLevel,
         faction = pFaction, engFaction = pEngFac, relation = pRelation,
     }
     if prevSpotted ~= name then
@@ -1731,8 +1810,10 @@ local function CheckUnit(unit)
         if MobSniperDB.soundAlert then
             PlayBell()
         end
-        local playerSubHint = nil
-        if isPlayerMatch then
+        local alertSubHint = nil
+        local mobRaidMark = radarMark
+        local fxColored = (NS.FormatAllMobEffects and NS.FormatAllMobEffects(name, true, isUnitPlayer)) or nil
+        if isPlayerMatch and pClassDisplay then
             local lvlTxt = (pLevel == -1) and "??" or tostring(pLevel or "?")
             local cHex = CLASS_HEX[pClassFile] or "|cffffffff"
             local detailStr = string.format("Lv %s %s", lvlTxt, pClassDisplay or "Player")
@@ -1740,13 +1821,19 @@ local function CheckUnit(unit)
             local facSuffix = (facColored ~= "") and (" (" .. facColored .. ")") or ""
             local coordStr = (px and py) and string.format(" (%.1f, %.1f)", px, py) or ""
             Print(string.format("Found %s%s|r — %s%s|r%s%s", cHex, name, cHex, detailStr, facSuffix, coordStr))
-            playerSubHint = string.format("%s%s|r%s |cffbbbbbb• Click SNIPE|r", cHex, detailStr, (facColored ~= "") and (" |cff888888•|r " .. facColored) or "")
+            if fxColored and fxColored ~= "" then
+                alertSubHint = "|cffff9933! |r" .. fxColored .. " |cff888888•|r " .. cHex .. detailStr .. "|r"
+            else
+                alertSubHint = string.format("%s%s|r%s |cffbbbbbb• Click SNIPE|r", cHex, detailStr, (facColored ~= "") and (" |cff888888•|r " .. facColored) or "")
+            end
+        elseif fxColored and fxColored ~= "" then
+            alertSubHint = "|cffff9933! |r" .. fxColored .. " |cffbbbbbb• Click SNIPE to mark & warn party|r"
         end
         if NS.FlashTargetButton then
             pcall(NS.FlashTargetButton, name, npcID, unit)
         end
         if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
-            pcall(NS.ShowAlertBanner, name, npcID, unit, false, playerSubHint, pClassFile)
+            pcall(NS.ShowAlertBanner, name, npcID, unit, false, alertSubHint, pClassFile, mobRaidMark)
         end
         pcall(NS.RecordRecentSnipe, name, { kind = "spotted", npcID = npcID, uiMapID = uiMapID, x = px, y = py })
         if NS.Map and NS.Map.RefreshPins then
@@ -1754,7 +1841,7 @@ local function CheckUnit(unit)
         end
     end
 
-    return name, isPlayerMatch, shortName
+    return name, isPlayerMatch, shortName, isEffectRadarMatch
 end
 
 local function GetSingleTargetableWatchedMob()
@@ -1784,6 +1871,13 @@ local function GetWatchedTargetName()
         return watchNPCIDLookup[guidNpcID]
     end
     local candName = fullName or shortName
+    if candName and NS.IsEffectRadarActive and NS.IsEffectRadarActive() then
+        local uIsPlayer = SafeBool(UnitIsPlayer("target"), false)
+        local matchedFx = NS.MatchesEffectRadar and NS.MatchesEffectRadar(candName, uIsPlayer) or nil
+        if matchedFx and #matchedFx > 0 then
+            return candName
+        end
+    end
     if candName and not NS.IsPlayerIgnored(candName) then
         local okP, cDisp, _, lvl = MatchesPlayerFilter("target")
         if okP then
@@ -1797,14 +1891,356 @@ local function GetWatchedTargetName()
     return nil, IsSecret(rawName)
 end
 
-local function BuildCallout(name)
+--------------------------------------------------------------------------------
+-- Mob Debuff / Skill Effect Tags & Party Warnings
+--------------------------------------------------------------------------------
+local MOB_EFFECT_PRESETS = {
+    { label = "Silence",      hex = "|cffff66cc", r = 1.00, g = 0.40, b = 0.80 },
+    { label = "Nature Lock",  hex = "|cff44dd66", r = 0.27, g = 0.87, b = 0.40 },
+    { label = "Spell Lock",   hex = "|cffbb77ff", r = 0.73, g = 0.47, b = 1.00 },
+    { label = "Interrupt",    hex = "|cffffaa44", r = 1.00, g = 0.67, b = 0.27 },
+    { label = "Fear",         hex = "|cffcc55ff", r = 0.80, g = 0.33, b = 1.00 },
+    { label = "Stun",         hex = "|cffffcc33", r = 1.00, g = 0.80, b = 0.20 },
+    { label = "Polymorph",    hex = "|cff66ccff", r = 0.40, g = 0.80, b = 1.00 },
+    { label = "Mind Control", hex = "|cffff5588", r = 1.00, g = 0.33, b = 0.53 },
+    { label = "Sleep",        hex = "|cff88aaff", r = 0.53, g = 0.67, b = 1.00 },
+    { label = "Root / Net",   hex = "|cff66dd99", r = 0.40, g = 0.87, b = 0.60 },
+    { label = "Disarm",       hex = "|cffcccccc", r = 0.80, g = 0.80, b = 0.80 },
+    { label = "Poison",       hex = "|cff44ee44", r = 0.27, g = 0.93, b = 0.27 },
+    { label = "Curse",        hex = "|cffaa66ff", r = 0.67, g = 0.40, b = 1.00 },
+    { label = "Disease",      hex = "|cffccaa55", r = 0.80, g = 0.67, b = 0.33 },
+    { label = "Magic",        hex = "|cff44aaff", r = 0.27, g = 0.67, b = 1.00 },
+    { label = "Mana Burn",    hex = "|cff5599ff", r = 0.33, g = 0.60, b = 1.00 },
+    { label = "Heal",         hex = "|cff88ff88", r = 0.53, g = 1.00, b = 0.53 },
+    { label = "Enrage",       hex = "|cffff4444", r = 1.00, g = 0.27, b = 0.27 },
+}
+NS.MOB_EFFECT_PRESETS = MOB_EFFECT_PRESETS
+
+local EFFECT_PRESET_HEX = {}
+for _, p in ipairs(MOB_EFFECT_PRESETS) do
+    EFFECT_PRESET_HEX[string.lower(p.label)] = p.hex
+end
+
+function NS.GetMobEffectInfo(name)
+    if type(name) ~= "string" or name == "" or not MobSniperDB or type(MobSniperDB.mobEffects) ~= "table" then
+        return nil
+    end
+    return MobSniperDB.mobEffects[string.lower(name)]
+end
+
+function NS.DoesMobEffectApply(name, isPlayer)
+    local info = NS.GetMobEffectInfo(name)
+    if not info then return false end
+    if isPlayer == true then
+        return info.applyPlayers == true
+    elseif isPlayer == false then
+        return info.applyMobs ~= false
+    end
+    return true
+end
+
+function NS.GetMobRaidMark(name, isPlayer)
+    if isPlayer ~= nil and not NS.DoesMobEffectApply(name, isPlayer) then
+        return nil
+    end
+    local info = NS.GetMobEffectInfo(name)
+    if info and type(info.raidMark) == "number" and info.raidMark >= 1 and info.raidMark <= 8 then
+        return info.raidMark
+    end
+    return nil
+end
+
+function NS.HasMobEffects(name, isPlayer)
+    if isPlayer ~= nil and not NS.DoesMobEffectApply(name, isPlayer) then
+        return false
+    end
+    local info = NS.GetMobEffectInfo(name)
+    if not info then return false end
+    if type(info.effects) == "table" and #info.effects > 0 then return true end
+    if type(info.note) == "string" and info.note ~= "" then return true end
+    if type(info.raidMark) == "number" and info.raidMark >= 1 and info.raidMark <= 8 then return true end
+    return false
+end
+
+function NS.FormatMobEffects(name, colored, isPlayer)
+    if isPlayer ~= nil and not NS.DoesMobEffectApply(name, isPlayer) then
+        return nil
+    end
+    local info = NS.GetMobEffectInfo(name)
+    if not info then return nil end
+    local parts = {}
+    if type(info.effects) == "table" then
+        for _, label in ipairs(info.effects) do
+            if type(label) == "string" and label ~= "" then
+                if colored then
+                    local hex = EFFECT_PRESET_HEX[string.lower(label)] or "|cffffaa44"
+                    parts[#parts + 1] = hex .. label .. "|r"
+                else
+                    parts[#parts + 1] = label
+                end
+            end
+        end
+    end
+    if type(info.note) == "string" and info.note ~= "" then
+        if colored then
+            parts[#parts + 1] = "|cffffdd88" .. info.note .. "|r"
+        else
+            parts[#parts + 1] = info.note
+        end
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, ", ")
+end
+
+function NS.SetMobEffects(name, effectsList, raidMark, note, silent, applyMobs, applyPlayers)
+    if type(name) ~= "string" or not MobSniperDB then return false end
+    name = name:match("^%s*(.-)%s*$")
+    if name == "" then return false end
+    if type(MobSniperDB.mobEffects) ~= "table" then MobSniperDB.mobEffects = {} end
+
+    local cleaned = {}
+    local seen = {}
+    if type(effectsList) == "table" then
+        for _, e in ipairs(effectsList) do
+            if type(e) == "string" then
+                local trimmed = e:match("^%s*(.-)%s*$")
+                if trimmed ~= "" then
+                    local lowE = string.lower(trimmed)
+                    if not seen[lowE] then
+                        seen[lowE] = true
+                        cleaned[#cleaned + 1] = trimmed
+                    end
+                end
+            end
+        end
+    end
+
+    local cleanNote = (type(note) == "string") and note:match("^%s*(.-)%s*$") or ""
+    local cleanMark = (type(raidMark) == "number" and raidMark >= 1 and raidMark <= 8) and math.floor(raidMark) or nil
+    local lower = string.lower(name)
+    local forMobs = (applyMobs ~= false)
+    local forPlayers = (applyPlayers == true)
+    if not forMobs and not forPlayers then
+        forMobs = true
+    end
+
+    if #cleaned == 0 and cleanNote == "" and not cleanMark then
+        MobSniperDB.mobEffects[lower] = nil
+        if not silent then
+            Print("Cleared debuff/effect tags for |cffffd100" .. name .. "|r.")
+        end
+    else
+        MobSniperDB.mobEffects[lower] = {
+            name = name,
+            effects = cleaned,
+            raidMark = cleanMark,
+            note = (cleanNote ~= "") and cleanNote or nil,
+            applyMobs = forMobs,
+            applyPlayers = forPlayers,
+        }
+        if not silent then
+            local desc = NS.FormatMobEffects(name, true) or ("Mark {rt" .. tostring(cleanMark or 8) .. "}")
+            local scope = (forMobs and forPlayers) and "Mobs & Players" or (forPlayers and "Players" or "Mobs")
+            Print("Tagged |cffffd100" .. name .. "|r (" .. scope .. "): " .. desc)
+        end
+    end
+
+    NS.UpdateSecureButton()
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+    return true
+end
+
+function NS.ClearMobEffects(name, silent)
+    if type(name) ~= "string" or not MobSniperDB or type(MobSniperDB.mobEffects) ~= "table" then return end
+    local lower = string.lower(name:match("^%s*(.-)%s*$") or "")
+    if lower == "" then return end
+    MobSniperDB.mobEffects[lower] = nil
+    NS.UpdateSecureButton()
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+    if not silent then
+        Print("Cleared debuff/effect tags for |cffffd100" .. name .. "|r.")
+    end
+end
+
+function NS.GetEffectRadar()
+    if not MobSniperDB then return nil end
+    if type(MobSniperDB.effectRadar) ~= "table" then
+        MobSniperDB.effectRadar = { enabled = false, effects = {}, applyMobs = true, applyPlayers = false, raidMark = 8, autoLearn = true }
+    end
+    return MobSniperDB.effectRadar
+end
+
+function NS.IsEffectRadarActive()
+    local er = NS.GetEffectRadar()
+    if not er or not er.enabled then return false end
+    if not er.applyMobs and not er.applyPlayers then return false end
+    if type(er.effects) ~= "table" then return false end
+    for _, v in pairs(er.effects) do
+        if v then return true end
+    end
+    return false
+end
+
+function NS.GetEffectRadarSummary()
+    local er = NS.GetEffectRadar()
+    if not er or type(er.effects) ~= "table" then return "None" end
+    local names = {}
+    for _, p in ipairs(MOB_EFFECT_PRESETS) do
+        if er.effects[string.lower(p.label)] then
+            names[#names + 1] = p.label
+        end
+    end
+    if #names == 0 then return "No effects selected" end
+    if #names <= 3 then return table.concat(names, ", ") end
+    return table.concat({ names[1], names[2], names[3] }, ", ") .. " (+" .. (#names - 3) .. ")"
+end
+
+function NS.GetAllKnownEffects(name, isPlayer)
+    if type(name) ~= "string" or name == "" then return nil, nil end
+    local lower = string.lower(name)
+    local out = {}
+    local seen = {}
+    local note = nil
+
+    local function AddEff(lbl)
+        if type(lbl) ~= "string" or lbl == "" then return end
+        local low = string.lower(lbl)
+        if not seen[low] then
+            seen[low] = true
+            out[#out + 1] = lbl
+        end
+    end
+
+    local manual = NS.GetMobEffectInfo(name)
+    if manual and (isPlayer == nil or NS.DoesMobEffectApply(name, isPlayer)) then
+        for _, lbl in ipairs(manual.effects or {}) do AddEff(lbl) end
+        if type(manual.note) == "string" and manual.note ~= "" then note = manual.note end
+    end
+
+    if isPlayer ~= true then
+        if MobSniperDB and type(MobSniperDB.learnedMobEffects) == "table" then
+            local learned = MobSniperDB.learnedMobEffects[lower]
+            if type(learned) == "table" then
+                for _, lbl in ipairs(learned) do AddEff(lbl) end
+            end
+        end
+        if NS.Abilities and NS.Abilities.GetBuiltInEffects then
+            local builtIn = NS.Abilities.GetBuiltInEffects(name)
+            if type(builtIn) == "table" then
+                for _, lbl in ipairs(builtIn) do AddEff(lbl) end
+            end
+        end
+    end
+
+    if #out == 0 and not note then return nil, nil end
+    return out, note
+end
+
+function NS.FormatAllMobEffects(name, colored, isPlayer)
+    local list, note = NS.GetAllKnownEffects(name, isPlayer)
+    if not list and not note then return nil end
+    local parts = {}
+    for _, label in ipairs(list or {}) do
+        if colored then
+            local hex = EFFECT_PRESET_HEX[string.lower(label)] or "|cffffaa44"
+            parts[#parts + 1] = hex .. label .. "|r"
+        else
+            parts[#parts + 1] = label
+        end
+    end
+    if note and note ~= "" then
+        parts[#parts + 1] = colored and ("|cffffdd88" .. note .. "|r") or note
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, ", ")
+end
+
+function NS.MatchesEffectRadar(name, isPlayer)
+    if not NS.IsEffectRadarActive() then return nil end
+    local er = NS.GetEffectRadar()
+    if isPlayer and not er.applyPlayers then return nil end
+    if (not isPlayer) and not er.applyMobs then return nil end
+    local allList = NS.GetAllKnownEffects(name, isPlayer)
+    if not allList or #allList == 0 then return nil end
+    local matched = {}
+    for _, lbl in ipairs(allList) do
+        if er.effects[string.lower(lbl)] then
+            matched[#matched + 1] = lbl
+        end
+    end
+    if #matched == 0 then return nil end
+    return matched, allList
+end
+
+function NS.NotifyEffectRadarChanged()
+    if NS.IsEffectRadarActive() and MobSniperDB and MobSniperDB.autoScan then
+        NS.BoostNameplateDistance()
+        WarnMobNameplatesIfNeeded()
+    end
+    NS.UpdateSecureButton()
+    if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
+    if NS.RefreshWatchListUI then NS.RefreshWatchListUI() end
+    if NS.ScanNearbyUnits then NS.ScanNearbyUnits() end
+end
+
+local function BuildCallout(name, isPlayer)
     local _, cx, cy
     if NS.DB and NS.DB.GetPlayerMapCoords then
         local okC, _, x, y = pcall(NS.DB.GetPlayerMapCoords)
         if okC then cx, cy = x, y end
     end
     local coordStr = (cx and cy) and string.format(" (%.1f, %.1f)", cx, cy) or ""
-    return string.format("[MobSniper] {rt8} %s%s", tostring(name or ""), coordStr)
+    local markIdx = (NS.GetMobRaidMark and NS.GetMobRaidMark(name, isPlayer))
+        or (NS.IsEffectRadarActive() and MobSniperDB.effectRadar and MobSniperDB.effectRadar.raidMark)
+        or 8
+    local fxPlain = (NS.FormatAllMobEffects and NS.FormatAllMobEffects(name, false, isPlayer))
+        or (NS.FormatMobEffects and NS.FormatMobEffects(name, false, isPlayer))
+        or nil
+    if fxPlain and fxPlain ~= "" then
+        return string.format("[MobSniper] {rt%d} %s — WARNING: %s%s", markIdx, tostring(name or ""), fxPlain, coordStr)
+    end
+    return string.format("[MobSniper] {rt%d} %s%s", markIdx, tostring(name or ""), coordStr)
+end
+
+function NS.AnnounceMobEffects(name)
+    if type(name) ~= "string" or name == "" then
+        name = GetBestUnitName("target") or GetWatchedTargetName() or NS.currentNearbyMob
+    end
+    if not name or name == "" then
+        Print("Select a mob or specify a name to warn your party.")
+        return false
+    end
+
+    local msg = BuildCallout(name)
+    local channel = GetGroupChatChannel()
+    if not channel then
+        Print("Not in a group — preview: " .. msg)
+        return false
+    end
+
+    local markIdx = (NS.GetMobRaidMark and NS.GetMobRaidMark(name))
+        or (NS.IsEffectRadarActive() and MobSniperDB.effectRadar and MobSniperDB.effectRadar.raidMark)
+        or 8
+    local fxPlain = ((NS.FormatAllMobEffects and NS.FormatAllMobEffects(name, false)) or (NS.FormatMobEffects and NS.FormatMobEffects(name, false)) or ""):gsub("|", "/")
+    local guid = SafeString(UnitGUID("target")) or name
+    if MobSniperDB and MobSniperDB.partyBell and not IsChatLocked() then
+        SafeSendAddonMsg("MARK|" .. name .. "|" .. guid .. "|" .. fxPlain .. "|" .. tostring(markIdx), channel)
+    end
+
+    if SafeSendChat(msg, channel) then
+        pendingCallout = nil
+        return true
+    elseif not InCombatLockdown() and OpenCalloutDraft(msg, channel) then
+        pendingCallout = nil
+        Print("Party warning draft ready. Press Enter to send.")
+        return true
+    else
+        pendingCallout = msg
+        Print("Party warning ready. Use /ms announce to open the draft.")
+        return false
+    end
 end
 
 -- Runs on the Snipe button or its keybind, never from the passive scanner.
@@ -1842,18 +2278,23 @@ function NS.OnSnipePingClick()
     if MobSniperDB.skipDead then dead = SafeBool(UnitIsDead("target"), nil) end
     if dead then return end
     local guid = SafeString(UnitGUID("target")) or name
+    local targetIsPlayer = SafeBool(UnitIsPlayer("target"), false)
 
     -- Ring party/raid members who also have MobSniper (with per-mob cooldown so rapid key taps don't spam)
     if dead == false and MobSniperDB.partyBell and not IsChatLocked() then
         if not syncedGUIDs[guid] or (now - syncedGUIDs[guid]) > ANNOUNCE_COOLDOWN then
             syncedGUIDs[guid] = now
-            SafeSendAddonMsg("MARK|" .. name .. "|" .. guid, channel)
+            local markIdx = (NS.GetMobRaidMark and NS.GetMobRaidMark(name, targetIsPlayer))
+                or (NS.IsEffectRadarActive() and MobSniperDB.effectRadar and MobSniperDB.effectRadar.raidMark)
+                or 8
+            local fxPlain = ((NS.FormatAllMobEffects and NS.FormatAllMobEffects(name, false, targetIsPlayer)) or (NS.FormatMobEffects and NS.FormatMobEffects(name, false, targetIsPlayer)) or ""):gsub("|", "/")
+            SafeSendAddonMsg("MARK|" .. name .. "|" .. guid .. "|" .. fxPlain .. "|" .. tostring(markIdx), channel)
         end
     end
 
     if MobSniperDB.partyAnnounce and (not announcedGUIDs[guid] or now - announcedGUIDs[guid] > ANNOUNCE_COOLDOWN) then
         announcedGUIDs[guid] = now
-        local msg = BuildCallout(name)
+        local msg = BuildCallout(name, targetIsPlayer)
         if dead == false and SafeSendChat(msg, channel) then
             pendingCallout = nil
         elseif not InCombatLockdown() and OpenCalloutDraft(msg, channel) then
@@ -2070,10 +2511,11 @@ end
 -- Periodically scans all visible nameplates, mouseover, target, focus, soft targets, group targets, and world tooltip objects
 function NS.ScanNearbyUnits()
     if not MobSniperDB or not MobSniperDB.autoScan then return end
-    if #MobSniperDB.watchList == 0 and not NS.IsPlayerFilterActive() then
+    if #MobSniperDB.watchList == 0 and not NS.IsPlayerFilterActive() and not (NS.IsEffectRadarActive and NS.IsEffectRadarActive()) then
         if NS.currentNearbyMob ~= nil or #NS.currentNearbyPlayers > 0 then
             NS.currentNearbyMob = nil
             NS.currentNearbyIsPlayer = false
+            NS.currentNearbyIsEffectRadar = false
             wipe(NS.currentNearbyPlayers)
             NS.UpdateSecureButton()
             if NS.UpdateButtonVisuals then NS.UpdateButtonVisuals() end
@@ -2084,15 +2526,16 @@ function NS.ScanNearbyUnits()
     -- Check world tooltip for hovered ground objects / caches / herbs / ore veins (isolated so tooltip quirks never abort unit scan)
     pcall(NS.CheckWorldTooltipObject)
 
-    local foundName, foundIsPlayer = nil, false
+    local foundName, foundIsPlayer, foundIsEffectRadar = nil, false, false
     local nearbyPlayers = {}
     local seenPlayer = {}
     local function ScanToken(unitToken)
-        local ok, n, isP, sName = pcall(CheckUnit, unitToken)
+        local ok, n, isP, sName, isFx = pcall(CheckUnit, unitToken)
         if not ok or not n then return end
         if not foundName then
             foundName = n
             foundIsPlayer = isP and true or false
+            foundIsEffectRadar = isFx and true or false
         end
         if isP then
             local low = string.lower(n)
@@ -2161,9 +2604,10 @@ function NS.ScanNearbyUnits()
         end
     end
 
-    if NS.currentNearbyMob ~= foundName or NS.currentNearbyIsPlayer ~= foundIsPlayer or playersChanged then
+    if NS.currentNearbyMob ~= foundName or NS.currentNearbyIsPlayer ~= foundIsPlayer or NS.currentNearbyIsEffectRadar ~= foundIsEffectRadar or playersChanged then
         NS.currentNearbyMob = foundName
         NS.currentNearbyIsPlayer = foundIsPlayer
+        NS.currentNearbyIsEffectRadar = foundIsEffectRadar
         NS.currentNearbyPlayers = nearbyPlayers
         NS.UpdateSecureButton()
     end
@@ -2175,7 +2619,7 @@ function NS.RestartScanner()
         scanTicker = nil
     end
     if MobSniperDB.autoScan and C_Timer and C_Timer.NewTicker then
-        if NS.HasTargetableWatchedMob() or NS.IsPlayerFilterActive() then
+        if NS.HasTargetableWatchedMob() or NS.IsPlayerFilterActive() or (NS.IsEffectRadarActive and NS.IsEffectRadarActive()) then
             NS.BoostNameplateDistance()
             WarnMobNameplatesIfNeeded()
         end
@@ -2197,6 +2641,8 @@ eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
 eventFrame:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
 eventFrame:RegisterEvent("UNIT_NAME_UPDATE")
 eventFrame:RegisterEvent("UNIT_TARGET")
+eventFrame:RegisterEvent("UNIT_SPELLCAST_START")
+eventFrame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_START")
 eventFrame:RegisterEvent("QUEST_LOG_UPDATE")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
@@ -2254,10 +2700,11 @@ end
 
 local function HandleLiveUnitEvent(unitToken)
     if not unitToken or IsSecret(unitToken) then return false end
-    local ok, n, isP, sName = pcall(CheckUnit, unitToken)
+    local ok, n, isP, sName, isFx = pcall(CheckUnit, unitToken)
     if not ok or not n then return false end
     NS.currentNearbyMob = n
     NS.currentNearbyIsPlayer = isP and true or false
+    NS.currentNearbyIsEffectRadar = isFx and true or false
     if isP then
         local low = string.lower(n)
         local exists = false
@@ -2288,14 +2735,17 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
         local shortSender = sender and sender:match("^([^%-]+)") or sender
         if not msg or not shortSender then return end
         if (myName and shortSender == myName) or (myFullName and shortSender == myFullName) then return end
-        local kind, mobName, guid = strsplit("|", msg or "")
+        local kind, mobName, guid, fxPlain, markStr = strsplit("|", msg or "")
         if kind == "MARK" and mobName and mobName ~= "" then
             local key = (guid and guid ~= "") and guid or mobName
             local now = GetTime()
             if not alertedGUIDs[key] or (now - alertedGUIDs[key]) > ALERT_COOLDOWN then
                 alertedGUIDs[key] = now
                 local npcID = ExtractNPCIDFromGUID(guid) or (NS.DB and NS.DB.GetMobNPCID(mobName))
-                NS.lastSpottedMob = { name = mobName, time = now, source = shortSender, npcID = npcID }
+                local syncedMark = tonumber(markStr)
+                if syncedMark and (syncedMark < 1 or syncedMark > 8) then syncedMark = nil end
+                local syncedFx = (fxPlain and fxPlain ~= "") and fxPlain or (NS.FormatMobEffects and NS.FormatMobEffects(mobName, false)) or nil
+                NS.lastSpottedMob = { name = mobName, time = now, source = shortSender, npcID = npcID, effects = syncedFx, raidMark = syncedMark }
                 if MobSniperDB.soundAlert then
                     PlayBell()
                 end
@@ -2303,7 +2753,11 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
                     pcall(NS.FlashTargetButton, mobName, npcID, nil)
                 end
                 if MobSniperDB.showBanner ~= false and NS.ShowAlertBanner then
-                    pcall(NS.ShowAlertBanner, mobName .. " (" .. (shortSender or "Party") .. ")", npcID, nil)
+                    local bannerHint = nil
+                    if syncedFx and syncedFx ~= "" then
+                        bannerHint = "|cffff9933WARNING:|r |cffffdd88" .. syncedFx .. "|r |cffbbbbbb• Marked by " .. (shortSender or "Party") .. "|r"
+                    end
+                    pcall(NS.ShowAlertBanner, mobName .. " (" .. (shortSender or "Party") .. ")", npcID, nil, false, bannerHint, nil, syncedMark)
                 end
                 pcall(NS.RecordRecentSnipe, mobName, { kind = "spotted", npcID = npcID, source = shortSender })
             end
@@ -2438,6 +2892,41 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4)
                 HandleLiveUnitEvent(src .. "target")
             end
         end
+    elseif event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_CHANNEL_START" then
+        local unitToken = SafeString(arg1)
+        if unitToken and unitToken ~= "player" and MobSniperDB and NS.Abilities and NS.Abilities.ClassifySpellName then
+            local er = NS.GetEffectRadar()
+            if er and er.autoLearn ~= false and not SafeBool(UnitIsPlayer(unitToken), true) and not SafeBool(UnitIsFriend("player", unitToken), true) then
+                local castFn = (event == "UNIT_SPELLCAST_CHANNEL_START") and UnitChannelInfo or UnitCastingInfo
+                if castFn then
+                    local okC, rawSpell = pcall(castFn, unitToken)
+                    local spellName = okC and SafeString(rawSpell) or nil
+                    local mobName = GetBestUnitName(unitToken)
+                    if spellName and mobName and not IsUnknownUnitName(mobName) then
+                        local detected = NS.Abilities.ClassifySpellName(spellName)
+                        if detected and #detected > 0 then
+                            local lower = string.lower(mobName)
+                            if type(MobSniperDB.learnedMobEffects) ~= "table" then MobSniperDB.learnedMobEffects = {} end
+                            local list = MobSniperDB.learnedMobEffects[lower]
+                            if type(list) ~= "table" then list = {}; MobSniperDB.learnedMobEffects[lower] = list end
+                            local seen = {}
+                            for _, e in ipairs(list) do seen[string.lower(e)] = true end
+                            local addedAny = false
+                            for _, e in ipairs(detected) do
+                                if not seen[string.lower(e)] then
+                                    seen[string.lower(e)] = true
+                                    list[#list + 1] = e
+                                    addedAny = true
+                                end
+                            end
+                            if addedAny and NS.IsEffectRadarActive() then
+                                HandleLiveUnitEvent(unitToken)
+                            end
+                        end
+                    end
+                end
+            end
+        end
     elseif event == "PLAYER_TARGET_CHANGED" or event == "UPDATE_MOUSEOVER_UNIT" or event == "PLAYER_SOFT_INTERACT_CHANGED" or event == "PLAYER_SOFT_ENEMY_CHANGED" or event == "PLAYER_SOFT_FRIEND_CHANGED" then
         local unitToken = (event == "PLAYER_TARGET_CHANGED" and "target")
             or (event == "UPDATE_MOUSEOVER_UNIT" and "mouseover")
@@ -2505,6 +2994,24 @@ SlashCmdList["MOBSNIPER"] = function(msg)
         if NS.OpenTargetActions then NS.OpenTargetActions() end
     elseif cmd == "announce" then
         DraftGroupCallout(rest)
+    elseif cmd == "warn" then
+        NS.AnnounceMobEffects(rest)
+    elseif cmd == "radar" then
+        if NS.OpenEffectRadar then NS.OpenEffectRadar() end
+    elseif cmd == "effect" or cmd == "effects" or cmd == "debuff" or cmd == "debuffs" then
+        local mobPart, fxPart = rest:match("^(.-)%s*|%s*(.+)$")
+        if mobPart and mobPart ~= "" and fxPart and fxPart ~= "" then
+            local list = {}
+            for item in fxPart:gmatch("[^,]+") do
+                local t = item:match("^%s*(.-)%s*$")
+                if t ~= "" then list[#list + 1] = t end
+            end
+            NS.SetMobEffects(mobPart, list, nil, nil, false)
+        elseif rest ~= "" then
+            if NS.OpenMobEffectEditor then NS.OpenMobEffectEditor(rest) end
+        elseif NS.OpenEffectRadar then
+            NS.OpenEffectRadar()
+        end
     elseif cmd == "clear" then
         NS.ClearWatchList()
     elseif cmd == "show" then

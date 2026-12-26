@@ -25,6 +25,15 @@ local BG_INPUT  = { 0.035, 0.038, 0.050, 1.00 }
 local BORDER_DIM  = { 0.18, 0.19, 0.24, 1.0 }
 local BORDER_SOFT = { 0.26, 0.28, 0.34, 1.0 }
 local SPOT_GREEN  = { 0.15, 0.95, 0.45, 1.0 }
+local WARN_AMBER  = { 1.00, 0.58, 0.15, 1.0 }
+
+local RAID_MARK_NAMES = { "Star", "Circle", "Diamond", "Triangle", "Moon", "Square", "Cross", "Skull" }
+local function GetRaidMarkTexture(idx)
+    if type(idx) == "number" and idx >= 1 and idx <= 8 then
+        return "Interface\\TargetingFrame\\UI-RaidTargetingIcon_" .. tostring(math.floor(idx))
+    end
+    return nil
+end
 
 local function GetAccentColor()
     local _, classToken = UnitClass("player")
@@ -74,7 +83,7 @@ local bannerTimer = 0
 local uiTickAccum = 0
 local searchDebounceTimer = nil
 
-local mainFrame, searchBox, searchPlaceholder, searchClearBtn, favSearchBtn, resultsScroll, resultsContent, playerFilterPanel, watchScroll, watchContent, watchHeader, watchPlayerBox, alertBanner, previewCard, copyFrame, clearRecentBtn, tipText, mapToggleBtn, objGlowBtn, objPinBtn
+local mainFrame, searchBox, searchPlaceholder, searchClearBtn, favSearchBtn, resultsScroll, resultsContent, playerFilterPanel, watchScroll, watchContent, watchHeader, watchPlayerBox, alertBanner, previewCard, copyFrame, effectEditorFrame, effectRadarFrame, clearRecentBtn, tipText, mapToggleBtn, objGlowBtn, objPinBtn, effectRadarBtn
 
 local CLASS_ICON_TEXTURE = "Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES"
 local PLAYER_CLASSES = {
@@ -1298,6 +1307,7 @@ local function CreateAlertBanner()
     bar:SetPoint("TOPLEFT", b, "TOPLEFT", 1, -1)
     bar:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", 1, 1)
     bar:SetColorTexture(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1)
+    b.bar = bar
 
     local skull = b:CreateTexture(nil, "OVERLAY")
     skull:SetSize(38, 38)
@@ -1348,7 +1358,7 @@ function NS.HideAlertBanner()
     end
 end
 
-function NS.ShowAlertBanner(mobName, npcID, unit, isObject, customHint, classFile)
+function NS.ShowAlertBanner(mobName, npcID, unit, isObject, customHint, classFile, raidMark)
     if not alertBanner then return end
     if MobSniperDB and MobSniperDB.showBanner == false then
         alertBanner:Hide()
@@ -1358,6 +1368,9 @@ function NS.ShowAlertBanner(mobName, npcID, unit, isObject, customHint, classFil
     bannerTimer = 3.5
     alertBanner:Show()
     if isObject then
+        alertBanner:SetBackdropColor(0.04, 0.11, 0.06, 0.95)
+        alertBanner:SetBackdropBorderColor(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1)
+        if alertBanner.bar then alertBanner.bar:SetColorTexture(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1) end
         alertBanner.title:SetText("|cff44ffccOBJECT:|r |cffffffff" .. tostring(mobName) .. "|r")
         alertBanner.hint:SetText("|cffbbbbbb3D ground waypoint pinned — look for glowing outline|r")
         alertBanner.skull:SetTexture(ICON_OBJECT)
@@ -1365,12 +1378,27 @@ function NS.ShowAlertBanner(mobName, npcID, unit, isObject, customHint, classFil
         alertBanner.model:Hide()
         alertBanner.skull:Show()
     else
-        alertBanner.title:SetText("|cff22ff77FOUND:|r |cffffffff" .. tostring(mobName) .. "|r")
-        alertBanner.hint:SetText(customHint or "|cffbbbbbbClick SNIPE or press keybind to target & ping|r")
-        if classFile and ApplyClassIcon(alertBanner.skull, classFile) then
-            -- Class icon fallback applied
+        local isWarn = (not classFile) and (
+            (NS.HasMobEffects and NS.HasMobEffects(mobName))
+            or (type(customHint) == "string" and (customHint:find("WARNING:", 1, true) ~= nil or customHint:find("! |r", 1, true) ~= nil))
+        )
+        if isWarn then
+            alertBanner:SetBackdropColor(0.14, 0.08, 0.03, 0.96)
+            alertBanner:SetBackdropBorderColor(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1)
+            if alertBanner.bar then alertBanner.bar:SetColorTexture(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1) end
+            alertBanner.title:SetText("|cffff9933WARNING:|r |cffffffff" .. tostring(mobName) .. "|r")
         else
-            alertBanner.skull:SetTexture(ICON_SKULL)
+            alertBanner:SetBackdropColor(0.04, 0.11, 0.06, 0.95)
+            alertBanner:SetBackdropBorderColor(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1)
+            if alertBanner.bar then alertBanner.bar:SetColorTexture(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1) end
+            alertBanner.title:SetText("|cff22ff77FOUND:|r |cffffffff" .. tostring(mobName) .. "|r")
+        end
+        alertBanner.hint:SetText(customHint or "|cffbbbbbbClick SNIPE or press keybind to target & ping|r")
+        local markTex = GetRaidMarkTexture(raidMark or (NS.GetMobRaidMark and NS.GetMobRaidMark(mobName)))
+        if classFile and ApplyClassIcon(alertBanner.skull, classFile) then
+            -- Class icon applied
+        else
+            alertBanner.skull:SetTexture(markTex or ICON_SKULL)
             alertBanner.skull:SetTexCoord(0.07, 0.93, 0.07, 0.93)
         end
         local resolvedID = npcID or (NS.DB and NS.DB.GetMobNPCID(mobName))
@@ -1441,34 +1469,50 @@ function NS.UpdateButtonVisuals()
 
     if nearby or (flashTimer > 0 and flashMobName) then
         local mobName = nearby or flashMobName
+        local isPlayerSpotted = (last and last.isPlayer and last.name == mobName)
+        local fxColored = (
+            (NS.FormatAllMobEffects and NS.FormatAllMobEffects(mobName, true, isPlayerSpotted and true or false))
+            or (NS.FormatMobEffects and NS.FormatMobEffects(mobName, true, isPlayerSpotted and true or false))
+            or (last and last.name == mobName and last.effects and ("|cffffdd88" .. last.effects .. "|r"))
+        ) or nil
+        local mobMarkTex = GetRaidMarkTexture((NS.GetMobRaidMark and NS.GetMobRaidMark(mobName, isPlayerSpotted and true or false)) or (last and last.name == mobName and last.raidMark)) or nil
         if last and last.isPlayer and last.classFile and ApplyClassIcon(btn.icon, last.classFile) then
             -- Class icon applied cleanly
         else
-            btn.icon:SetTexture(ICON_SKULL)
+            btn.icon:SetTexture(mobMarkTex or ICON_SKULL)
             btn.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
         end
-        btn.status:SetText("|cff22ff77SPOTTED! CLICK TO TARGET|r")
-        btn.mobText:SetText("|cffffffff" .. mobName .. "|r")
-        if last and last.isPlayer and last.name == mobName then
-            local clsInfo = last.classFile and PLAYER_CLASS_BY_FILE[last.classFile]
-            local cHex = clsInfo and clsInfo.hex or "|cffffffff"
-            local lvlTxt = (last.level == -1) and "??" or tostring(last.level or "?")
-            local facStr = ""
-            if last.faction then
-                local fHex = (last.engFaction == "Horde") and "|cffff4d4d" or (last.engFaction == "Alliance" and "|cff4da6ff" or "|cffdddddd")
-                facStr = " • " .. fHex .. last.faction .. "|r"
-            end
-            if last.relation then
-                local rHex = (last.relation == "Enemy") and "|cffff5555" or "|cff44ff88"
-                facStr = facStr .. " (" .. rHex .. last.relation .. "|r)"
-            end
-            btn.hint:SetText(string.format("%sLv %s %s|r%s", cHex, lvlTxt, last.className or "Player", facStr))
+        if fxColored and fxColored ~= "" then
+            btn.status:SetText("|cffff9933WARNING! CLICK TO MARK & WARN|r")
+            btn.mobText:SetText("|cffffffff" .. mobName .. "|r")
+            btn.hint:SetText("|cffff9933! |r" .. fxColored)
+            btn:SetBackdropColor(0.14, 0.08, 0.03, 0.96)
+            btn:SetBackdropBorderColor(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1.0)
+            btn.accentBar:SetColorTexture(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1)
         else
-            btn.hint:SetText(nearby and "|cff88ffaaMarked nearby - click or tap key|r" or "|cffffe066Alert triggered - click to target|r")
+            btn.status:SetText("|cff22ff77SPOTTED! CLICK TO TARGET|r")
+            btn.mobText:SetText("|cffffffff" .. mobName .. "|r")
+            if isPlayerSpotted then
+                local clsInfo = last.classFile and PLAYER_CLASS_BY_FILE[last.classFile]
+                local cHex = clsInfo and clsInfo.hex or "|cffffffff"
+                local lvlTxt = (last.level == -1) and "??" or tostring(last.level or "?")
+                local facStr = ""
+                if last.faction then
+                    local fHex = (last.engFaction == "Horde") and "|cffff4d4d" or (last.engFaction == "Alliance" and "|cff4da6ff" or "|cffdddddd")
+                    facStr = " • " .. fHex .. last.faction .. "|r"
+                end
+                if last.relation then
+                    local rHex = (last.relation == "Enemy") and "|cffff5555" or "|cff44ff88"
+                    facStr = facStr .. " (" .. rHex .. last.relation .. "|r)"
+                end
+                btn.hint:SetText(string.format("%sLv %s %s|r%s", cHex, lvlTxt, last.className or "Player", facStr))
+            else
+                btn.hint:SetText(nearby and "|cff88ffaaMarked nearby - click or tap key|r" or "|cffffe066Alert triggered - click to target|r")
+            end
+            btn:SetBackdropColor(0.04, 0.13, 0.07, 0.95)
+            btn:SetBackdropBorderColor(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1.0)
+            btn.accentBar:SetColorTexture(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1)
         end
-        btn:SetBackdropColor(0.04, 0.13, 0.07, 0.95)
-        btn:SetBackdropBorderColor(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1.0)
-        btn.accentBar:SetColorTexture(SPOT_GREEN[1], SPOT_GREEN[2], SPOT_GREEN[3], 1)
         UpdateButtonPortrait(mobName, last and last.npcID, last and last.unit)
         return
     end
@@ -1500,6 +1544,20 @@ function NS.UpdateButtonVisuals()
             UpdateButtonPortrait(nil, nil, nil)
             return
         end
+        if NS.IsEffectRadarActive and NS.IsEffectRadarActive() then
+            local er = NS.GetEffectRadar and NS.GetEffectRadar()
+            local rmTex = GetRaidMarkTexture(er and er.raidMark or 8)
+            btn.icon:SetTexture(rmTex or ICON_SKULL)
+            btn.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+            local scanTag = MobSniperDB.autoScan and "|cff22ff77SCAN|r " or "|cff888888OFF|r "
+            btn.status:SetText(scanTag .. "|cffcccccc•|r |cffff9933EFFECT RADAR|r")
+            btn.mobText:SetText("|cffffdd88" .. (NS.GetEffectRadarSummary and NS.GetEffectRadarSummary() or "Effects") .. "|r")
+            btn.hint:SetText("|cff888888Auto-scanning nearby mobs  •  Right-click: menu|r")
+            btn:SetBackdropBorderColor(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 0.85)
+            btn.accentBar:SetColorTexture(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1)
+            UpdateButtonPortrait(nil, nil, nil)
+            return
+        end
         btn.status:SetText("|cffccccccMobSniper|r")
         btn.mobText:SetText("|cff888888No mobs watched|r")
         btn.hint:SetText("|cff777777Right-click to search quests/mobs|r")
@@ -1510,7 +1568,8 @@ function NS.UpdateButtonVisuals()
 
     local scanTag = MobSniperDB.autoScan and "|cff22ff77SCAN|r " or "|cff888888OFF|r "
     local plyTag = (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()) and " |cff69ccf0+PLY|r" or ""
-    btn.status:SetText(string.format("%s|cffcccccc•|r |cffffd100SNIPE (%d)|r%s", scanTag, count, plyTag))
+    local fxTag = (NS.IsEffectRadarActive and NS.IsEffectRadarActive()) and " |cffff9933+FX|r" or ""
+    btn.status:SetText(string.format("%s|cffcccccc•|r |cffffd100SNIPE (%d)|r%s%s", scanTag, count, plyTag, fxTag))
 
     if last and last.name and NS.IsWatchedMob(last.name) then
         local who = last.source and (" (" .. last.source .. ")") or ""
@@ -2584,9 +2643,42 @@ function NS.RefreshWatchListUI()
             end)
             row.pin:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
+            row.fx = CreateFlatButton(row, 18, 18, "!")
+            row.fx:SetPoint("RIGHT", row.pin, "LEFT", -2, 0)
+            row.fx:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+            row.fxIcon = row.fx:CreateTexture(nil, "OVERLAY")
+            row.fxIcon:SetSize(13, 13)
+            row.fxIcon:SetPoint("CENTER", 0, 0)
+            row.fxIcon:Hide()
+            row.fx:HookScript("OnEnter", function(self)
+                local mn = self._mobName or "mob"
+                local fxInfo = NS.GetMobEffectInfo and NS.GetMobEffectInfo(mn)
+                local fxColored = NS.FormatMobEffects and NS.FormatMobEffects(mn, true)
+                local rm = NS.GetMobRaidMark and NS.GetMobRaidMark(mn)
+                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                GameTooltip:AddLine("Mob Effects & Party Warning", 1, 0.65, 0.2)
+                if fxColored and fxColored ~= "" then
+                    GameTooltip:AddLine("Effects: " .. fxColored, 1, 1, 1, true)
+                else
+                    GameTooltip:AddLine("No debuff/skill tags set yet.", 0.75, 0.75, 0.75)
+                end
+                if fxInfo then
+                    local scope = (fxInfo.applyMobs ~= false and fxInfo.applyPlayers == true) and "Mobs & Players"
+                        or (fxInfo.applyPlayers == true and "Players only" or "Mobs only")
+                    GameTooltip:AddLine("Applies to: " .. scope, 0.75, 0.85, 0.95)
+                end
+                if rm and RAID_MARK_NAMES[rm] then
+                    GameTooltip:AddLine("Raid Mark: " .. RAID_MARK_NAMES[rm], 1, 0.85, 0.3)
+                end
+                GameTooltip:AddLine("Left-click: Edit debuff/skill tags & raid mark", 0.75, 0.9, 1)
+                GameTooltip:AddLine("Right-click: Warn party now", 0.3, 1, 0.55)
+                GameTooltip:Show()
+            end)
+            row.fx:HookScript("OnLeave", function() GameTooltip:Hide() end)
+
             row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             row.label:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
-            row.label:SetPoint("RIGHT", row.pin, "LEFT", -4, 0)
+            row.label:SetPoint("RIGHT", row.fx, "LEFT", -4, 0)
             row.label:SetJustifyH("LEFT")
             row.label:SetWordWrap(false)
 
@@ -2640,6 +2732,16 @@ function NS.RefreshWatchListUI()
             local quests = NS.DB and NS.DB.GetActiveQuestProgressForTarget and NS.DB.GetActiveQuestProgressForTarget(mobName, wID, type(objectID) == "number" and objectID or nil, sources) or {}
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
             GameTooltip:AddLine(mobName .. (wIsSpot and " |cff66ccff[Location]|r" or (wIsObj and " |cff44ffcc[Object]|r" or "")), mr, mg, mb)
+            if not wIsSpot and not wIsObj then
+                local fxColored = NS.FormatMobEffects and NS.FormatMobEffects(mobName, true)
+                local rm = NS.GetMobRaidMark and NS.GetMobRaidMark(mobName)
+                if fxColored and fxColored ~= "" then
+                    GameTooltip:AddLine("Effects: " .. fxColored, 1, 0.72, 0.25, true)
+                end
+                if rm and RAID_MARK_NAMES[rm] then
+                    GameTooltip:AddLine("Raid Mark: " .. RAID_MARK_NAMES[rm], 1, 0.85, 0.35)
+                end
+            end
             local canOpenDungeon = false
             for idx = 1, math.min(#dungeons, 3) do
                 local dungeon = dungeons[idx]
@@ -2693,6 +2795,39 @@ function NS.RefreshWatchListUI()
                 NS.Map.PinNearestForMob(mobName, wID, wObjID, wExact)
             end
         end)
+        if row.fx then
+            row.fx._mobName = mobName
+            if wIsObj or wIsSpot then
+                row.fx:Hide()
+                row.label:ClearAllPoints()
+                row.label:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
+                row.label:SetPoint("RIGHT", row.pin, "LEFT", -4, 0)
+            else
+                row.fx:Show()
+                row.label:ClearAllPoints()
+                row.label:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
+                row.label:SetPoint("RIGHT", row.fx, "LEFT", -4, 0)
+                local hasFx = NS.HasMobEffects and NS.HasMobEffects(mobName)
+                local rm = NS.GetMobRaidMark and NS.GetMobRaidMark(mobName)
+                local rmTex = GetRaidMarkTexture(rm)
+                row.fx:SetSelected(hasFx and true or false)
+                if rmTex then
+                    row.fx:SetText("")
+                    row.fxIcon:SetTexture(rmTex)
+                    row.fxIcon:Show()
+                else
+                    row.fxIcon:Hide()
+                    row.fx:SetText(hasFx and "|cffff9933!|r" or "|cff888888!|r")
+                end
+                row.fx:SetScript("OnClick", function(_, button)
+                    if button == "RightButton" then
+                        if NS.AnnounceMobEffects then NS.AnnounceMobEffects(mobName) end
+                    elseif NS.OpenMobEffectEditor then
+                        NS.OpenMobEffectEditor(mobName)
+                    end
+                end)
+            end
+        end
         row.up:SetAlpha(i > 1 and 1 or 0.35)
         row.down:SetAlpha(i < #list and 1 or 0.35)
         row.up:SetScript("OnClick", function()
@@ -2720,6 +2855,11 @@ function NS.RefreshWatchListUI()
     if tabButtons and tabButtons["PLAYERS"] then
         local active = NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()
         tabButtons["PLAYERS"]:SetText(active and "|cff22ff77*|r |cff69ccf0Players|r" or "|cff69ccf0Players|r")
+    end
+    if effectRadarBtn then
+        local fxActive = NS.IsEffectRadarActive and NS.IsEffectRadarActive() or false
+        effectRadarBtn:SetSelected(fxActive)
+        effectRadarBtn:SetText(fxActive and "|cff22ff77*|r |cffff9933Effects|r" or "|cffff9933! Effects|r")
     end
     -- If Watch List just resolved npcIDs (e.g. right after /reload), sync the floating minibar portrait too
     if NS.targetBtn and NS.targetBtn.icon and NS.targetBtn.icon:IsShown() and NS.targetBtn.model and not NS.targetBtn.model._msLoaded and #list > 0 then
@@ -2892,6 +3032,7 @@ local function CreateMainFrame()
     end)
     objPinBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
+    local leftHeaderAnchor = objPinBtn
     if issecretvalue then
         local targetBtn = CreateFlatButton(f, 56, 22, "Target")
         targetBtn:SetPoint("RIGHT", objPinBtn, "LEFT", -4, 0)
@@ -2903,7 +3044,29 @@ local function CreateMainFrame()
             GameTooltip:Show()
         end)
         targetBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+        leftHeaderAnchor = targetBtn
     end
+
+    effectRadarBtn = CreateFlatButton(f, 68, 22, "|cffff9933! Effects|r")
+    effectRadarBtn:SetPoint("RIGHT", leftHeaderAnchor, "LEFT", -4, 0)
+    local fxInitActive = NS.IsEffectRadarActive and NS.IsEffectRadarActive() or false
+    effectRadarBtn:SetSelected(fxInitActive)
+    effectRadarBtn:SetText(fxInitActive and "|cff22ff77*|r |cffff9933Effects|r" or "|cffff9933! Effects|r")
+    effectRadarBtn:SetScript("OnClick", function()
+        if NS.OpenEffectRadar then
+            NS.OpenEffectRadar()
+        end
+    end)
+    effectRadarBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine("Effect Radar (Auto-Scan Dangerous Mobs)", 1, 0.65, 0.2)
+        GameTooltip:AddLine("Check debuffs/skills (Silence, Nature Lock, Fear, Polymorph, etc.) to automatically scan nearby mobs, alert you, mark them, and warn your party — no mob names needed!", 1, 1, 1, true)
+        if NS.IsEffectRadarActive and NS.IsEffectRadarActive() then
+            GameTooltip:AddLine("Active: " .. (NS.GetEffectRadarSummary and NS.GetEffectRadarSummary() or ""), 0.2, 1, 0.5, true)
+        end
+        GameTooltip:Show()
+    end)
+    effectRadarBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
 
     -- Flat Search Bar
     local searchWrap = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -3757,6 +3920,16 @@ local function CreateCopyFrame()
         if name then NS.ToggleMob(name) end
     end)
     c.watchBtn = watchBtn
+
+    local fxBtn = CreateFlatButton(c, 144, 22, "|cffff9933Effects / Warn|r")
+    fxBtn:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 12, 9)
+    fxBtn:SetScript("OnClick", function()
+        local name = c.targetName
+        c:Hide()
+        if name and NS.OpenMobEffectEditor then NS.OpenMobEffectEditor(name) end
+    end)
+    c.fxBtn = fxBtn
+
     c:SetScript("OnHide", function(self) self.targetName = nil end)
 
     c:Hide()
@@ -3768,6 +3941,7 @@ local function ShowCopyName(name, showWatchAction)
     copyFrame:SetHeight(showWatchAction and 104 or 78)
     copyFrame.targetName = showWatchAction and name or nil
     copyFrame.watchBtn:SetShown(showWatchAction)
+    if copyFrame.fxBtn then copyFrame.fxBtn:SetShown(showWatchAction) end
     if showWatchAction then
         copyFrame.watchBtn:SetText(NS.IsWatchedMob(name) and "Remove from Watch List" or "Add to Watch List")
     end
@@ -3775,6 +3949,543 @@ local function ShowCopyName(name, showWatchAction)
     copyFrame:Show()
     copyFrame.editBox:SetFocus()
     copyFrame.editBox:HighlightText()
+end
+
+--------------------------------------------------------------------------------
+-- Mob Debuff / Skill Effect Editor & Party Warning Popup
+--------------------------------------------------------------------------------
+local function CreateEffectEditorFrame()
+    local f = CreateFrame("Frame", "MobSniperEffectEditor", UIParent, "BackdropTemplate")
+    f:SetSize(382, 404)
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 50)
+    f:SetFrameStrata("DIALOG")
+    f:SetToplevel(true)
+    SetFlatBackdrop(f, BG_MAIN, BORDER_SOFT)
+    f:SetClampedToScreen(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    table.insert(UISpecialFrames, "MobSniperEffectEditor")
+
+    local accent = f:CreateTexture(nil, "OVERLAY")
+    accent:SetHeight(2)
+    accent:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+    accent:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+    accent:SetColorTexture(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1)
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
+    title:SetText("|cffff9933Mob Effects & Party Warning|r")
+
+    local closeBtn = CreateFlatButton(f, 20, 20, "x")
+    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -10, -8)
+    closeBtn:SetScript("OnClick", function() f:Hide() end)
+
+    local mobWrap = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    mobWrap:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -34)
+    mobWrap:SetSize(354, 24)
+    SetFlatBackdrop(mobWrap, BG_INPUT, BORDER_SOFT)
+
+    local mobBox = CreateFrame("EditBox", "MobSniperEffectMobBox", mobWrap)
+    mobBox:SetPoint("TOPLEFT", mobWrap, "TOPLEFT", 7, 0)
+    mobBox:SetPoint("BOTTOMRIGHT", mobWrap, "BOTTOMRIGHT", -7, 0)
+    mobBox:SetFontObject("GameFontHighlight")
+    mobBox:SetAutoFocus(false)
+    mobBox:SetMaxLetters(80)
+    mobBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    mobBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    f.mobBox = mobBox
+
+    local mobPlaceholder = mobBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    mobPlaceholder:SetPoint("LEFT", mobBox, "LEFT", 2, 0)
+    mobPlaceholder:SetText("Type mob name (e.g. Diseased Ghoul)...")
+    mobBox:SetScript("OnTextChanged", function(self)
+        local txt = (self:GetText() or ""):match("^%s*(.-)%s*$")
+        f._mobName = (txt ~= "") and txt or nil
+        if txt == "" then mobPlaceholder:Show() else mobPlaceholder:Hide() end
+    end)
+
+    local fxHeader = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    fxHeader:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -64)
+    fxHeader:SetText("Select debuffs / dangerous skills this mob casts:")
+
+    f._selectedEffects = {}
+    f._selectedMark = nil
+    f._presetBtns = {}
+
+    local presets = NS.MOB_EFFECT_PRESETS or {}
+    local cols = 3
+    local btnW, btnH = 114, 21
+    local gapX, gapY = 6, 4
+    local startY = -80
+
+    local function RefreshPresetVisuals()
+        for _, entry in ipairs(f._presetBtns) do
+            local on = f._selectedEffects[entry.lower] == true
+            entry.btn:SetSelected(on)
+            entry.btn:SetText(on and (entry.preset.hex .. entry.preset.label .. "|r") or ("|cffcccccc" .. entry.preset.label .. "|r"))
+        end
+    end
+
+    for idx, preset in ipairs(presets) do
+        local col = (idx - 1) % cols
+        local row = math.floor((idx - 1) / cols)
+        local b = CreateFlatButton(f, btnW, btnH, preset.label)
+        b:SetPoint("TOPLEFT", f, "TOPLEFT", 14 + col * (btnW + gapX), startY - row * (btnH + gapY))
+        local low = string.lower(preset.label)
+        b:SetScript("OnClick", function()
+            if f._selectedEffects[low] then
+                f._selectedEffects[low] = nil
+            else
+                f._selectedEffects[low] = true
+            end
+            RefreshPresetVisuals()
+        end)
+        f._presetBtns[#f._presetBtns + 1] = { btn = b, preset = preset, lower = low }
+    end
+
+    local gridRows = math.ceil(#presets / cols)
+    local noteLabelY = startY - gridRows * (btnH + gapY) - 8
+
+    local noteLabel = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    noteLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 14, noteLabelY)
+    noteLabel:SetText("Custom effect / callout note (optional):")
+
+    local noteWrap = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    noteWrap:SetPoint("TOPLEFT", f, "TOPLEFT", 14, noteLabelY - 15)
+    noteWrap:SetSize(354, 24)
+    SetFlatBackdrop(noteWrap, BG_INPUT, BORDER_SOFT)
+
+    local noteBox = CreateFrame("EditBox", "MobSniperEffectNoteBox", noteWrap)
+    noteBox:SetPoint("TOPLEFT", noteWrap, "TOPLEFT", 7, 0)
+    noteBox:SetPoint("BOTTOMRIGHT", noteWrap, "BOTTOMRIGHT", -7, 0)
+    noteBox:SetFontObject("GameFontHighlightSmall")
+    noteBox:SetAutoFocus(false)
+    noteBox:SetMaxLetters(90)
+    noteBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    noteBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    f.noteBox = noteBox
+
+    local notePlaceholder = noteBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    notePlaceholder:SetPoint("LEFT", noteBox, "LEFT", 2, 0)
+    notePlaceholder:SetText("e.g. Nature Lock, Kick Heal, AoE Silence...")
+    noteBox:SetScript("OnTextChanged", function(self)
+        if (self:GetText() or "") == "" then notePlaceholder:Show() else notePlaceholder:Hide() end
+    end)
+
+    local markY = noteLabelY - 48
+    local markLabel = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    markLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 14, markY)
+    markLabel:SetText("Raid Mark:")
+
+    f._markBtns = {}
+    local function RefreshMarkVisuals()
+        if f._autoMarkBtn then
+            f._autoMarkBtn:SetSelected(f._selectedMark == nil)
+        end
+        for mIdx, mb in ipairs(f._markBtns) do
+            mb:SetSelected(f._selectedMark == mIdx)
+        end
+    end
+
+    local autoMarkBtn = CreateFlatButton(f, 44, 22, "Auto")
+    autoMarkBtn:SetPoint("LEFT", markLabel, "RIGHT", 8, 0)
+    autoMarkBtn:SetScript("OnClick", function()
+        f._selectedMark = nil
+        RefreshMarkVisuals()
+    end)
+    autoMarkBtn:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Default Raid Mark (Skull)", 1, 0.85, 0.3)
+        GameTooltip:AddLine("Uses your default Skull Mark setting when sniping this mob.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    autoMarkBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    f._autoMarkBtn = autoMarkBtn
+
+    for mIdx = 1, 8 do
+        local mb = CreateFlatButton(f, 24, 22, "")
+        mb:SetPoint("LEFT", autoMarkBtn, "RIGHT", 4 + (mIdx - 1) * 28, 0)
+        local tex = mb:CreateTexture(nil, "OVERLAY")
+        tex:SetSize(15, 15)
+        tex:SetPoint("CENTER", 0, 0)
+        tex:SetTexture(GetRaidMarkTexture(mIdx))
+        mb:SetScript("OnClick", function()
+            if f._selectedMark == mIdx then
+                f._selectedMark = nil
+            else
+                f._selectedMark = mIdx
+            end
+            RefreshMarkVisuals()
+        end)
+        mb:HookScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine("Mark with " .. (RAID_MARK_NAMES[mIdx] or ("Icon " .. mIdx)), 1, 0.85, 0.3)
+            GameTooltip:Show()
+        end)
+        mb:HookScript("OnLeave", function() GameTooltip:Hide() end)
+        f._markBtns[mIdx] = mb
+    end
+
+    local scopeLabel = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    scopeLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 14, markY - 26)
+    scopeLabel:SetText("Apply to:")
+
+    local mobsCB = CreateFlatCheckbox(f, 16)
+    mobsCB:SetPoint("LEFT", scopeLabel, "RIGHT", 10, 0)
+    local mobsCBLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    mobsCBLabel:SetPoint("LEFT", mobsCB, "RIGHT", 5, 0)
+    mobsCBLabel:SetText("Mobs (NPCs)")
+    f.mobsCB = mobsCB
+
+    local playersCB = CreateFlatCheckbox(f, 16)
+    playersCB:SetPoint("LEFT", mobsCBLabel, "RIGHT", 18, 0)
+    local playersCBLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    playersCBLabel:SetPoint("LEFT", playersCB, "RIGHT", 5, 0)
+    playersCBLabel:SetText("Players")
+    f.playersCB = playersCB
+
+    local watchCB = CreateFlatCheckbox(f, 16)
+    watchCB:SetPoint("TOPLEFT", f, "TOPLEFT", 14, markY - 48)
+    local watchCBLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    watchCBLabel:SetPoint("LEFT", watchCB, "RIGHT", 6, 0)
+    watchCBLabel:SetText("Keep on Watch List (auto-scan & alert when spotted)")
+    f.watchCB = watchCB
+
+    local function CommitEditor()
+        local name = (f.mobBox and f.mobBox:GetText() or f._mobName or ""):match("^%s*(.-)%s*$")
+        if not name or name == "" then
+            NS.Print("Type a mob name first.")
+            if f.mobBox then f.mobBox:SetFocus() end
+            return nil
+        end
+        f._mobName = name
+        local list = {}
+        for _, entry in ipairs(f._presetBtns) do
+            if f._selectedEffects[entry.lower] then
+                list[#list + 1] = entry.preset.label
+            end
+        end
+        for _, extra in ipairs(f._extraEffects or {}) do
+            list[#list + 1] = extra
+        end
+        local noteTxt = (f.noteBox:GetText() or ""):match("^%s*(.-)%s*$")
+        local forMobs = f.mobsCB:GetChecked() and true or false
+        local forPlayers = f.playersCB:GetChecked() and true or false
+        if not forMobs and not forPlayers then
+            forMobs = true
+            f.mobsCB:SetChecked(true)
+        end
+        if NS.SetMobEffects then
+            NS.SetMobEffects(name, list, f._selectedMark, noteTxt, false, forMobs, forPlayers)
+        end
+        if f.watchCB:GetChecked() and not NS.IsWatchedMob(name) then
+            NS.AddMob(name, true)
+        end
+        return name
+    end
+
+    local clearBtn = CreateFlatButton(f, 64, 24, "Clear")
+    clearBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 12)
+    clearBtn:SetScript("OnClick", function()
+        if f._mobName and NS.ClearMobEffects then
+            NS.ClearMobEffects(f._mobName, false)
+        end
+        wipe(f._selectedEffects)
+        f._extraEffects = {}
+        f._selectedMark = nil
+        f.noteBox:SetText("")
+        RefreshPresetVisuals()
+        RefreshMarkVisuals()
+    end)
+
+    local warnBtn = CreateFlatButton(f, 144, 24, "|cffff9933Save & Warn Party|r")
+    warnBtn:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 12)
+    warnBtn:SetScript("OnClick", function()
+        local name = CommitEditor()
+        f:Hide()
+        if name and NS.AnnounceMobEffects then
+            NS.AnnounceMobEffects(name)
+        end
+    end)
+
+    local saveBtn = CreateFlatButton(f, 76, 24, "Save")
+    saveBtn:SetPoint("RIGHT", warnBtn, "LEFT", -6, 0)
+    saveBtn:SetScript("OnClick", function()
+        CommitEditor()
+        f:Hide()
+    end)
+
+    f._refreshVisuals = function()
+        RefreshPresetVisuals()
+        RefreshMarkVisuals()
+    end
+
+    f:Hide()
+    effectEditorFrame = f
+end
+
+--------------------------------------------------------------------------------
+-- Effect Radar Popup (Auto-Scan Nearby Mobs by Debuff / Skill — No Typing!)
+--------------------------------------------------------------------------------
+local function CreateEffectRadarFrame()
+    local f = CreateFrame("Frame", "MobSniperEffectRadar", UIParent, "BackdropTemplate")
+    f:SetSize(392, 376)
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 50)
+    f:SetFrameStrata("DIALOG")
+    f:SetToplevel(true)
+    SetFlatBackdrop(f, BG_MAIN, BORDER_SOFT)
+    f:SetClampedToScreen(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    table.insert(UISpecialFrames, "MobSniperEffectRadar")
+
+    local accent = f:CreateTexture(nil, "OVERLAY")
+    accent:SetHeight(2)
+    accent:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+    accent:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+    accent:SetColorTexture(WARN_AMBER[1], WARN_AMBER[2], WARN_AMBER[3], 1)
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
+    title:SetText("|cffff9933Effect Radar|r |cff888888• Auto-Scan Nearby Mobs|r")
+
+    local closeTop = CreateFlatButton(f, 20, 20, "x")
+    closeTop:SetPoint("TOPRIGHT", f, "TOPRIGHT", -10, -8)
+    closeTop:SetScript("OnClick", function() f:Hide() end)
+
+    local enableCB = CreateFlatCheckbox(f, 16)
+    enableCB:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -34)
+    local enableLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    enableLabel:SetPoint("LEFT", enableCB, "RIGHT", 6, 0)
+    enableLabel:SetText("|cff22ff77Enable Effect Radar|r")
+    f.enableCB = enableCB
+
+    local mobsCB = CreateFlatCheckbox(f, 16)
+    mobsCB:SetPoint("LEFT", enableLabel, "RIGHT", 18, 0)
+    local mobsLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    mobsLabel:SetPoint("LEFT", mobsCB, "RIGHT", 5, 0)
+    mobsLabel:SetText("Mobs")
+    f.mobsCB = mobsCB
+
+    local playersCB = CreateFlatCheckbox(f, 16)
+    playersCB:SetPoint("LEFT", mobsLabel, "RIGHT", 14, 0)
+    local playersLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    playersLabel:SetPoint("LEFT", playersCB, "RIGHT", 5, 0)
+    playersLabel:SetText("Players")
+    f.playersCB = playersCB
+
+    local fxHeader = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    fxHeader:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -58)
+    fxHeader:SetText("Auto-detect & warn on nearby mobs that cast:")
+
+    f._presetBtns = {}
+    local presets = NS.MOB_EFFECT_PRESETS or {}
+    local cols = 3
+    local btnW, btnH = 118, 21
+    local gapX, gapY = 5, 4
+    local startY = -74
+
+    local function RefreshRadarUI()
+        local er = NS.GetEffectRadar and NS.GetEffectRadar()
+        if not er then return end
+        f.enableCB:SetChecked(er.enabled == true)
+        f.mobsCB:SetChecked(er.applyMobs ~= false)
+        f.playersCB:SetChecked(er.applyPlayers == true)
+        f.autoLearnCB:SetChecked(er.autoLearn ~= false)
+        for _, entry in ipairs(f._presetBtns) do
+            local on = er.effects and er.effects[entry.lower] == true
+            entry.btn:SetSelected(on)
+            entry.btn:SetText(on and (entry.preset.hex .. entry.preset.label .. "|r") or ("|cffcccccc" .. entry.preset.label .. "|r"))
+        end
+        for mIdx, mb in ipairs(f._markBtns) do
+            mb:SetSelected((er.raidMark or 8) == mIdx)
+        end
+    end
+
+    enableCB:SetScript("OnClick", function(self)
+        local er = NS.GetEffectRadar and NS.GetEffectRadar()
+        if not er then return end
+        er.enabled = not er.enabled
+        RefreshRadarUI()
+        if NS.NotifyEffectRadarChanged then NS.NotifyEffectRadarChanged() end
+    end)
+
+    mobsCB:SetScript("OnClick", function()
+        local er = NS.GetEffectRadar and NS.GetEffectRadar()
+        if not er then return end
+        er.applyMobs = not (er.applyMobs ~= false)
+        if not er.applyMobs and not er.applyPlayers then er.applyMobs = true end
+        RefreshRadarUI()
+        if NS.NotifyEffectRadarChanged then NS.NotifyEffectRadarChanged() end
+    end)
+
+    playersCB:SetScript("OnClick", function()
+        local er = NS.GetEffectRadar and NS.GetEffectRadar()
+        if not er then return end
+        er.applyPlayers = not (er.applyPlayers == true)
+        if not er.applyMobs and not er.applyPlayers then er.applyMobs = true end
+        RefreshRadarUI()
+        if NS.NotifyEffectRadarChanged then NS.NotifyEffectRadarChanged() end
+    end)
+
+    for idx, preset in ipairs(presets) do
+        local col = (idx - 1) % cols
+        local row = math.floor((idx - 1) / cols)
+        local b = CreateFlatButton(f, btnW, btnH, preset.label)
+        b:SetPoint("TOPLEFT", f, "TOPLEFT", 14 + col * (btnW + gapX), startY - row * (btnH + gapY))
+        local low = string.lower(preset.label)
+        b:SetScript("OnClick", function()
+            local er = NS.GetEffectRadar and NS.GetEffectRadar()
+            if not er then return end
+            if type(er.effects) ~= "table" then er.effects = {} end
+            if er.effects[low] then
+                er.effects[low] = nil
+            else
+                er.effects[low] = true
+                er.enabled = true
+            end
+            RefreshRadarUI()
+            if NS.NotifyEffectRadarChanged then NS.NotifyEffectRadarChanged() end
+        end)
+        f._presetBtns[#f._presetBtns + 1] = { btn = b, preset = preset, lower = low }
+    end
+
+    local markY = -240
+    local markLabel = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    markLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 14, markY)
+    markLabel:SetText("Raid Mark:")
+
+    f._markBtns = {}
+    for mIdx = 1, 8 do
+        local mb = CreateFlatButton(f, 24, 22, "")
+        mb:SetPoint("LEFT", markLabel, "RIGHT", 10 + (mIdx - 1) * 28, 0)
+        local tex = mb:CreateTexture(nil, "OVERLAY")
+        tex:SetSize(15, 15)
+        tex:SetPoint("CENTER", 0, 0)
+        tex:SetTexture(GetRaidMarkTexture(mIdx))
+        mb:SetScript("OnClick", function()
+            local er = NS.GetEffectRadar and NS.GetEffectRadar()
+            if not er then return end
+            er.raidMark = mIdx
+            RefreshRadarUI()
+            if NS.NotifyEffectRadarChanged then NS.NotifyEffectRadarChanged() end
+        end)
+        mb:HookScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine("Mark radar threats with " .. (RAID_MARK_NAMES[mIdx] or ("Icon " .. mIdx)), 1, 0.85, 0.3)
+            GameTooltip:Show()
+        end)
+        mb:HookScript("OnLeave", function() GameTooltip:Hide() end)
+        f._markBtns[mIdx] = mb
+    end
+
+    local autoLearnCB = CreateFlatCheckbox(f, 16)
+    autoLearnCB:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -270)
+    local autoLearnLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    autoLearnLabel:SetPoint("LEFT", autoLearnCB, "RIGHT", 6, 0)
+    autoLearnLabel:SetText("Auto-learn mob skills when they cast (custom mobs too)")
+    autoLearnCB:SetScript("OnClick", function()
+        local er = NS.GetEffectRadar and NS.GetEffectRadar()
+        if not er then return end
+        er.autoLearn = not (er.autoLearn ~= false)
+        RefreshRadarUI()
+    end)
+    f.autoLearnCB = autoLearnCB
+
+    local infoTxt = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    infoTxt:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -296)
+    infoTxt:SetPoint("RIGHT", f, "RIGHT", -14, 0)
+    infoTxt:SetJustifyH("LEFT")
+    infoTxt:SetText("When a matching mob enters range: amber WARNING alert + SNIPE bar. Click SNIPE (or keybind) to mark, ping & warn party!")
+
+    local customBtn = CreateFlatButton(f, 134, 24, "Tag Specific Mob...")
+    customBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 12)
+    customBtn:SetScript("OnClick", function()
+        f:Hide()
+        local tName = NS.GetBestUnitName and NS.GetBestUnitName("target") or ""
+        if NS.OpenMobEffectEditor then NS.OpenMobEffectEditor(tName) end
+    end)
+
+    local closeBtn = CreateFlatButton(f, 64, 24, "Close")
+    closeBtn:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 12)
+    closeBtn:SetScript("OnClick", function() f:Hide() end)
+
+    local clearBtn = CreateFlatButton(f, 72, 24, "Clear All")
+    clearBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
+    clearBtn:SetScript("OnClick", function()
+        local er = NS.GetEffectRadar and NS.GetEffectRadar()
+        if not er then return end
+        wipe(er.effects)
+        er.enabled = false
+        RefreshRadarUI()
+        if NS.NotifyEffectRadarChanged then NS.NotifyEffectRadarChanged() end
+    end)
+
+    f.Refresh = RefreshRadarUI
+    f:Hide()
+    effectRadarFrame = f
+end
+
+function NS.OpenEffectRadar()
+    if not effectRadarFrame then return end
+    if effectRadarFrame.Refresh then effectRadarFrame.Refresh() end
+    effectRadarFrame:Show()
+end
+
+function NS.OpenMobEffectEditor(mobName, defaultForPlayer)
+    if not effectEditorFrame then return end
+    mobName = (type(mobName) == "string") and mobName:match("^%s*(.-)%s*$") or ""
+
+    local f = effectEditorFrame
+    f._mobName = (mobName ~= "") and mobName or nil
+    if f.mobBox then
+        f.mobBox:SetText(mobName)
+    end
+
+    wipe(f._selectedEffects)
+    f._extraEffects = {}
+    local presetLookup = {}
+    for _, entry in ipairs(f._presetBtns) do
+        presetLookup[entry.lower] = true
+    end
+
+    local info = (mobName ~= "" and NS.GetMobEffectInfo) and NS.GetMobEffectInfo(mobName) or nil
+    if info and type(info.effects) == "table" then
+        for _, label in ipairs(info.effects) do
+            if type(label) == "string" and label ~= "" then
+                local low = string.lower(label)
+                if presetLookup[low] then
+                    f._selectedEffects[low] = true
+                else
+                    f._extraEffects[#f._extraEffects + 1] = label
+                end
+            end
+        end
+    end
+    f._selectedMark = (info and type(info.raidMark) == "number") and info.raidMark or nil
+    f.noteBox:SetText((info and info.note) or "")
+    if info then
+        f.mobsCB:SetChecked(info.applyMobs ~= false)
+        f.playersCB:SetChecked(info.applyPlayers == true)
+    elseif defaultForPlayer then
+        f.mobsCB:SetChecked(false)
+        f.playersCB:SetChecked(true)
+    else
+        f.mobsCB:SetChecked(true)
+        f.playersCB:SetChecked(false)
+    end
+    f.watchCB:SetChecked(true)
+    f._refreshVisuals()
+    f:Show()
+    if mobName == "" and f.mobBox then
+        f.mobBox:SetFocus()
+    end
 end
 
 function NS.OpenTargetActions()
@@ -4128,6 +4839,28 @@ local function RegisterLegacyUnitMenus()
             rootDescription:CreateButton(label, function()
                 NS.ToggleMob(name)
             end)
+            local ctxUnit = ResolveContextUnit(ownerRegion, contextData, tag)
+            local isFriendlyPlayerTag = (tag == "MENU_UNIT_PARTY" or tag == "MENU_UNIT_RAID" or tag == "MENU_UNIT_RAID_PLAYER" or tag == "MENU_UNIT_FRIEND")
+            local isPlayerCtx = isFriendlyPlayerTag or tag == "MENU_UNIT_ENEMY_PLAYER" or tag == "MENU_UNIT_PLAYER"
+            if not isPlayerCtx and ctxUnit and NS.SafeUnitExists and NS.SafeUnitExists(ctxUnit) then
+                local okP, uIsP = pcall(UnitIsPlayer, ctxUnit)
+                if okP and not IsSecretVal(uIsP) and uIsP then
+                    isPlayerCtx = true
+                end
+            end
+            if (not isFriendlyPlayerTag) or (NS.HasMobEffects and NS.HasMobEffects(name, true)) then
+                local fxBtnLabel = isPlayerCtx and "Set Player Effects / Debuffs..." or "Set Mob Effects / Debuffs..."
+                rootDescription:CreateButton(fxBtnLabel, function()
+                    if NS.OpenMobEffectEditor then NS.OpenMobEffectEditor(name, isPlayerCtx) end
+                end)
+                if NS.HasMobEffects and NS.HasMobEffects(name, isPlayerCtx) then
+                    local fxShort = NS.FormatMobEffects and NS.FormatMobEffects(name, false, isPlayerCtx) or "Marked"
+                    if #fxShort > 28 then fxShort = fxShort:sub(1, 25) .. "..." end
+                    rootDescription:CreateButton("Warn Party (" .. fxShort .. ")", function()
+                        if NS.AnnounceMobEffects then NS.AnnounceMobEffects(name) end
+                    end)
+                end
+            end
             if (NS.IsPlayerFilterActive and NS.IsPlayerFilterActive()) or (NS.IsPlayerIgnored and NS.IsPlayerIgnored(name)) then
                 local skipped = NS.IsPlayerIgnored and NS.IsPlayerIgnored(name)
                 rootDescription:CreateButton(skipped and "Unskip in Player Radar" or "Skip in Player Radar", function()
@@ -4148,7 +4881,12 @@ end
 
 local function RegisterContextMenus()
     if Menu and Menu.ModifyMenu then
-        RegisterLegacyUnitMenus()
+        -- On WoW: Forever / secret-value clients (issecretvalue ~= nil), registering
+        -- Menu.ModifyMenu on MENU_UNIT_* taints Blizzard's Menu LayoutFrame and causes
+        -- unit right-click menu items (Invite, Focus, etc.) to stack on top of each other.
+        if not issecretvalue then
+            RegisterLegacyUnitMenus()
+        end
         -- Blizzard Quest Objective Tracker & Quest Log right-click menus
         local questMenuTags = {
             "MENU_QUEST_OBJECTIVE_TRACKER",
@@ -4203,6 +4941,8 @@ function NS.CreateUI()
     CreateMainFrame()
     CreatePreviewCard()
     CreateCopyFrame()
+    CreateEffectEditorFrame()
+    CreateEffectRadarFrame()
     RegisterContextMenus()
 end
 
